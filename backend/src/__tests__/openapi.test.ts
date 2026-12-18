@@ -224,4 +224,54 @@ describe("OpenAPI document", () => {
       expect(result.errors.some((error) => error.path === "ENABLE_API_DOCS")).toBe(true);
     }
   });
+
+  it("mounts /api/docs after helmet and rate limiting so security and RateLimit-* headers are present (issue #542)", async () => {
+    const jsonRes = await fetch(`${baseUrl}/api/docs/openapi.json`);
+    expect(jsonRes.status).toBe(200);
+    expect(jsonRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(jsonRes.headers.get("content-security-policy")).toBeTruthy();
+    expect(jsonRes.headers.get("ratelimit-limit")).toBeTruthy();
+    expect(jsonRes.headers.get("ratelimit-remaining")).toBeTruthy();
+
+    const uiRes = await fetch(`${baseUrl}/api/docs/`);
+    expect(uiRes.status).toBe(200);
+    expect(uiRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(uiRes.headers.get("content-security-policy")).toBeTruthy();
+    expect(uiRes.headers.get("ratelimit-limit")).toBeTruthy();
+  });
+
+  it("treats ENABLE_API_DOCS='false' and unset as disabled in production and rejects non-boolean strings (issue #542)", async () => {
+    const { parseConfig } = await import("../lib/configSchema");
+    const baseProdEnv: Record<string, string> = {
+      NODE_ENV: "production",
+      DATABASE_URL: "postgresql://user:pass@db.example.com:5432/freelance",
+      JWT_SECRET: "Pr0d-S3cret-Value-With-Plenty-Of-Variety-9xQ!",
+      SOROBAN_RPC_URL: "https://soroban-testnet.stellar.org",
+      FRONTEND_URL: "https://app.example.com",
+      CORS_ORIGIN: "https://app.example.com",
+      METRICS_TOKEN: "metrics-production-token-1234567890",
+      ESCROW_CONTRACT_ID: "CALNRFGMUI7MLNLWO445U2BSDENF6DENURHXXFFRT6PV5GSOQX7GZGP7",
+      DISPUTE_CONTRACT_ID: "CB24TF5GPP7EA6VWK4KZWBHHSY6FWNV3DKOGSZSDK347EODGGNPN7IMF",
+      REPUTATION_CONTRACT_ID: "CA5GXR4LVH5DYGB2RZDFAM3VNJW6LQ5EKUKURSLZBJGAH7LFJAOHKSET",
+      USDC_CONTRACT_ID: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+      XLM_CONTRACT_ID: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+    };
+
+    const unsetResult = parseConfig(baseProdEnv);
+    expect(unsetResult.success).toBe(true);
+    if (unsetResult.success) {
+      expect(unsetResult.data.ENABLE_API_DOCS).toBe(false);
+    }
+
+    const falseResult = parseConfig({ ...baseProdEnv, ENABLE_API_DOCS: "false" });
+    expect(falseResult.success).toBe(true);
+    if (falseResult.success) {
+      expect(falseResult.data.ENABLE_API_DOCS).toBe(false);
+    }
+
+    for (const invalid of ["yes", "1", "0", "enabled"]) {
+      const badResult = parseConfig({ ...baseProdEnv, ENABLE_API_DOCS: invalid });
+      expect(badResult.success).toBe(false);
+    }
+  });
 });

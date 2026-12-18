@@ -416,6 +416,85 @@ describe("GET /api/users/me/export (Issue #310)", () => {
     );
     consoleInfoSpy.mockRestore();
   });
+
+  it("restricts exported messages to requester-authored records and strips counterparty identifiers (Issue #537)", async () => {
+    const token = await tokenFor(USER);
+    const consoleInfoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    h.user.findUnique.mockImplementation(({ where, select, include }: any) => {
+      if (select?.sessions) {
+        return Promise.resolve({ id: `auth_${where.stellarAddress}`, sessions: [{ tokenVersion: 0 }] });
+      }
+      if (include) {
+        return Promise.resolve({
+          id: "user-123",
+          stellarAddress: USER,
+          displayName: "Alice Developer",
+          email: "alice@example.com",
+          bio: null,
+          notifyOnDispute: true,
+          notifyOnRelease: true,
+          notifyOnRefund: true,
+          notifyOnProposal: true,
+          notifyOnAssignment: true,
+          createdAt: new Date("2026-01-01T00:00:00.000Z"),
+          jobsAsClient: [
+            { id: "job-1", title: "Audit", clientId: "user-123", freelancerId: "other-freelancer-999", milestones: [] },
+          ],
+          jobsAsFreelancer: [
+            { id: "job-2", title: "UI", clientId: "other-client-888", freelancerId: "user-123", milestones: [] },
+          ],
+          proposals: [],
+          uploadedDeliverables: [],
+          ratingsGiven: [{ id: "r-given", jobId: "job-1", raterId: "user-123", rateeId: "other-freelancer-999", score: 5, comment: "Great" }],
+          ratingsReceived: [{ id: "r-recv", jobId: "job-2", raterId: "other-client-888", rateeId: "user-123", score: 5, comment: "Solid" }],
+          savedJobs: [],
+          notifications: [],
+          messagesSent: [],
+        });
+      }
+      return Promise.resolve({ id: "user-123", stellarAddress: USER });
+    });
+
+    h.message.findMany.mockResolvedValue([
+      {
+        id: "msg-own",
+        jobId: "job-1",
+        senderId: "user-123",
+        body: "My own message",
+        createdAt: new Date("2026-01-02T00:00:00.000Z"),
+        readAt: null,
+        sender: { stellarAddress: USER, displayName: "Alice Developer" },
+      },
+    ]);
+
+    const res = await fetch(`${baseUrl}/api/users/me/export`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as any;
+
+    expect(h.message.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { senderId: "user-123" },
+      }),
+    );
+    const callArg = h.message.findMany.mock.calls[0]?.[0] as any;
+    expect(callArg.where.OR).toBeUndefined();
+    expect(callArg.include).toBeUndefined();
+
+    expect(json.messages).toHaveLength(1);
+    expect(json.messages[0].body).toBe("My own message");
+    expect(json.messages[0].sender).toBeUndefined();
+
+    expect(json.jobs.asClient[0].freelancerId).toBeUndefined();
+    expect(json.jobs.asFreelancer[0].clientId).toBeUndefined();
+    expect(json.ratings.given[0].rateeId).toBeUndefined();
+    expect(json.ratings.received[0].raterId).toBeUndefined();
+
+    consoleInfoSpy.mockRestore();
+  });
 });
 
 describe("DELETE /api/users/me (Issue #310)", () => {

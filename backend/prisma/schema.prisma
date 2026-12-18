@@ -322,6 +322,8 @@ model Dispute {
   /// Snapshot of the on-chain ownership check (dispute id, escrow contract,
   /// raised_by, dispute_for mapping) recorded at verification time (#514).
   verificationEvidence     Json?
+  /// Legal hold flag preventing automatic retention purge of dispute evidence (#534).
+  legalHold                Boolean       @default(false)
   createdAt                DateTime      @default(now())
 
   /// Notes and attachments each party submitted before arbitration (#78).
@@ -417,24 +419,46 @@ model DisputeApproval {
 }
 
 model DisputeEvidence {
-  id        String   @id @default(cuid())
-  disputeId String
-  dispute   Dispute  @relation(fields: [disputeId], references: [id], onDelete: Cascade)
-  authorId  String
-  author    User     @relation("DisputeEvidenceAuthor", fields: [authorId], references: [id])
-  /// The party's written submission. Null when only a file was attached.
-  note      String?
-  fileName  String?
-  fileUrl   String?
-  fileSize  Int?
-  fileType  String?
+  id           String    @id @default(cuid())
+  disputeId    String
+  dispute      Dispute   @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+  authorId     String
+  author       User      @relation("DisputeEvidenceAuthor", fields: [authorId], references: [id])
+  /// The party's written submission. Null when only a file was attached or after retention purge.
+  note         String?
+  fileName     String?
+  fileUrl      String?
+  fileSize     Int?
+  fileType     String?
   /// SHA-256 of inline attachment bytes (not of the data URL wrapper).
-  checksum  String?
-  createdAt DateTime @default(now())
+  checksum     String?
+  /// Canonical SHA-256 digest of the submitted evidence payload (note/file metadata/bytes) (#534).
+  contentHash  String?
+  /// Byte size of the evidence payload (#534).
+  contentBytes Int?
+  /// Timestamp when sensitive content was redacted/purged by the retention policy (#534).
+  purgedAt     DateTime?
+  createdAt    DateTime  @default(now())
 
   // Reads are "this dispute's evidence, oldest first", cursor-paginated on
   // (createdAt, id).
   @@index([disputeId, createdAt, id])
+  @@index([purgedAt])
+}
+
+/// Audit log of reads and downloads of dispute evidence (#534).
+/// Retained independently of evidence payload redaction; never stores sensitive content.
+model DisputeEvidenceAccessLog {
+  id           String   @id @default(cuid())
+  disputeId    String
+  evidenceId   String?
+  actorAddress String
+  action       String
+  createdAt    DateTime @default(now())
+
+  @@index([disputeId, createdAt])
+  @@index([evidenceId, createdAt])
+  @@index([actorAddress, createdAt])
 }
 
 // ---------------------------------------------------------------------------

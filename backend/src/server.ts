@@ -5,7 +5,11 @@ import { config } from "./config";
 import { prisma } from "./db";
 import { startIndexer } from "./indexer";
 import { createShutdownHandler } from "./lib/shutdown";
-import { startCleanupJob, type CleanupTargetStore } from "./lib/cleanup";
+import {
+  startCleanupJob,
+  type CleanupTargetStore,
+  type DisputeEvidenceRetentionStore,
+} from "./lib/cleanup";
 import { startArchiveJob } from "./lib/archiver";
 import { IndexerLeaseManager, createPrismaLeaseStore } from "./lib/indexerLease";
 import { startWebhookRetryWorker } from "./lib/webhooks";
@@ -99,11 +103,13 @@ async function main() {
       userSession: prisma.userSession as unknown as CleanupTargetStore,
       emailVerificationToken: prisma.emailVerificationToken as unknown as CleanupTargetStore,
       webhookDelivery: prisma.webhookDelivery as unknown as CleanupTargetStore,
+      disputeEvidence: prisma.disputeEvidence as unknown as DisputeEvidenceRetentionStore,
     },
     intervalMs: config.CLEANUP_INTERVAL_MS,
     batchSize: config.CLEANUP_BATCH_SIZE,
     webhookSuccessRetentionDays: config.WEBHOOK_DELIVERY_SUCCESS_RETENTION_DAYS,
     webhookDeadLetterRetentionDays: config.WEBHOOK_DELIVERY_DEAD_LETTER_RETENTION_DAYS,
+    disputeEvidenceRetentionDays: config.DISPUTE_EVIDENCE_RETENTION_DAYS,
     isLeader: () => cleanupLease.isLeader,
   });
 

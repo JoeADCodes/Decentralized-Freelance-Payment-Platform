@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   cleanupExpiredAuthRows,
+  purgeExpiredDisputeEvidence,
   startCleanupJob,
   DEFAULT_WEBHOOK_SUCCESS_RETENTION_DAYS,
   DEFAULT_WEBHOOK_DEAD_LETTER_RETENTION_DAYS,
   type CleanupStores,
+  type DisputeEvidenceRetentionStore,
 } from "../lib/cleanup";
 
 type Row = Record<string, any>;
@@ -287,5 +289,111 @@ describe("startCleanupJob (#554)", () => {
 
     await expect(job.runOnce()).resolves.toBeNull();
     expect(errorLog).toHaveBeenCalled();
+  });
+});
+
+describe("purgeExpiredDisputeEvidence (#534)", () => {
+  it("redacts evidence payloads past retention while preserving hashes and respecting legalHold", async () => {
+    const rows: Row[] = [
+      {
+        id: "ev_expired",
+        note: "sensitive note",
+        fileUrl: "data:text/plain;base64,abc",
+        fileName: "secret.txt",
+        fileType: "text/plain",
+        checksum: "a".repeat(64),
+        contentHash: "b".repeat(64),
+        purgedAt: null,
+        dispute: {
+          legalHold: false,
+          status: "RESOLVED",
+          resolvedAt: new Date(NOW.getTime() - 100 * 24 * 60 * 60 * 1000),
+        },
+      },
+      {
+        id: "ev_legal_hold",
+        note: "held note",
+        fileUrl: null,
+        fileName: null,
+        fileType: null,
+        checksum: null,
+        contentHash: "c".repeat(64),
+        purgedAt: null,
+        dispute: {
+          legalHold: true,
+          status: "RESOLVED",
+          resolvedAt: new Date(NOW.getTime() - 100 * 24 * 60 * 60 * 1000),
+        },
+      },
+      {
+        id: "ev_recent",
+        note: "recent note",
+        fileUrl: null,
+        fileName: null,
+        fileType: null,
+        checksum: null,
+        contentHash: "d".repeat(64),
+        purgedAt: null,
+        dispute: {
+          legalHold: false,
+          status: "RESOLVED",
+          resolvedAt: new Date(NOW.getTime() - 10 * 24 * 60 * 60 * 1000),
+        },
+      },
+    ];
+
+    const store: DisputeEvidenceRetentionStore = {
+      findMany: vi.fn(async ({ where, take }) => {
+        const cutoff = (where.dispute as any).resolvedAt.lt as Date;
+        return rows
+          .filter(
+            (r) =>
+              r.purgedAt === null &&
+              r.dispute.legalHold === false &&
+              ["RESOLVED", "REFUNDED"].includes(r.dispute.status) &&
+              r.dispute.resolvedAt < cutoff,
+          )
+          .slice(0, take)
+          .map((r) => ({ id: r.id }));
+      }),
+      updateMany: vi.fn(async ({ where, data }) => {
+        const ids = where.id.in as string[];
+        let count = 0;
+        for (const r of rows) {
+          if (ids.includes(r.id) && r.purgedAt === null) {
+            Object.assign(r, data);
+            count++;
+          }
+        }
+        return { count };
+      }),
+    };
+
+    const purged = await purgeExpiredDisputeEvidence(store, NOW, { retentionDays: 90 });
+    expect(purged).toBe(1);
+
+    expect(rows[0].note).toBeNull();
+    expect(rows[0].fileUrl).toBeNull();
+    expect(rows[0].fileName).toBeNull();
+    expect(rows[0].fileType).toBeNull();
+    expect(rows[0].purgedAt).toEqual(NOW);
+    expect(rows[0].checksum).toBe("a".repeat(64));
+    expect(rows[0].contentHash).toBe("b".repeat(64));
+
+    // Legal hold & recent disputes remain untouched
+    expect(rows[1].note).toBe("held note");
+    expect(rows[1].purgedAt).toBeNull();
+    expect(rows[2].note).toBe("recent note");
+    expect(rows[2].purgedAt).toBeNull();
+  });
+
+  it("is a no-op when retentionDays is 0", async () => {
+    const store: DisputeEvidenceRetentionStore = {
+      findMany: vi.fn(),
+      updateMany: vi.fn(),
+    };
+    const purged = await purgeExpiredDisputeEvidence(store, NOW, { retentionDays: 0 });
+    expect(purged).toBe(0);
+    expect(store.findMany).not.toHaveBeenCalled();
   });
 });

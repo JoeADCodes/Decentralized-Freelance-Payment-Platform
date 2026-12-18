@@ -27,6 +27,8 @@ export const DEFAULT_CLEANUP_BATCH_SIZE = 500;
 export const DEFAULT_WEBHOOK_SUCCESS_RETENTION_DAYS = 30;
 /** Default retention for dead-lettered webhook deliveries: 90 days. */
 export const DEFAULT_WEBHOOK_DEAD_LETTER_RETENTION_DAYS = 90;
+/** Default retention for dispute evidence after terminal resolution: 90 days (#534). */
+export const DEFAULT_DISPUTE_EVIDENCE_RETENTION_DAYS = 90;
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
@@ -40,11 +42,25 @@ export interface CleanupTargetStore {
   deleteMany(args: { where: Record<string, unknown> }): Promise<{ count: number }>;
 }
 
+export interface DisputeEvidenceRetentionStore {
+  findMany(args: {
+    where: Record<string, unknown>;
+    select: Record<string, boolean>;
+    take: number;
+    orderBy?: Record<string, unknown>;
+  }): Promise<Array<Record<string, unknown>>>;
+  updateMany(args: {
+    where: Record<string, unknown>;
+    data: Record<string, unknown>;
+  }): Promise<{ count: number }>;
+}
+
 export interface CleanupStores {
   authNonce: CleanupTargetStore;
   userSession: CleanupTargetStore;
   emailVerificationToken: CleanupTargetStore;
   webhookDelivery: CleanupTargetStore;
+  disputeEvidence?: DisputeEvidenceRetentionStore;
 }
 
 export interface CleanupOptions {
@@ -52,6 +68,7 @@ export interface CleanupOptions {
   batchSize?: number;
   webhookSuccessRetentionDays?: number;
   webhookDeadLetterRetentionDays?: number;
+  disputeEvidenceRetentionDays?: number;
   /** Safety cap per target; omitted means drain every matching batch. */
   maxBatchesPerTarget?: number;
 }
@@ -62,6 +79,71 @@ export interface CleanupResult {
   verificationTokens: number;
   webhookSuccess: number;
   webhookDeadLetters: number;
+  disputeEvidencePurged?: number;
+}
+
+/**
+ * Privacy-safe retention purge for dispute evidence (#534).
+ *
+ * Redacts `note`, `fileUrl`, `fileName`, and `fileType` and sets `purgedAt`
+ * for terminal disputes (`RESOLVED`/`REFUNDED`) past the retention window that
+ * are not under `legalHold`. Content hashes (`checksum`, `contentHash`) and
+ * access logs are preserved for auditability.
+ */
+export async function purgeExpiredDisputeEvidence(
+  store: DisputeEvidenceRetentionStore,
+  now: Date = new Date(),
+  options: {
+    retentionDays?: number;
+    batchSize?: number;
+    maxBatches?: number;
+  } = {},
+): Promise<number> {
+  const retentionDays = options.retentionDays ?? DEFAULT_DISPUTE_EVIDENCE_RETENTION_DAYS;
+  if (retentionDays <= 0) return 0;
+
+  const batchSize = Math.max(1, options.batchSize ?? DEFAULT_CLEANUP_BATCH_SIZE);
+  const maxBatches = Math.max(1, options.maxBatches ?? Number.MAX_SAFE_INTEGER);
+  const cutoff = new Date(now.getTime() - retentionDays * MS_PER_DAY);
+
+  const where = {
+    purgedAt: null,
+    dispute: {
+      legalHold: false,
+      status: { in: ["RESOLVED", "REFUNDED"] },
+      resolvedAt: { lt: cutoff },
+    },
+  };
+
+  let total = 0;
+  for (let batch = 0; batch < maxBatches; batch++) {
+    const rows = await store.findMany({
+      where,
+      select: { id: true },
+      take: batchSize,
+      orderBy: { id: "asc" },
+    });
+    if (rows.length === 0) break;
+
+    const keys = rows
+      .map((row) => row.id)
+      .filter((value): value is string => typeof value === "string");
+    if (keys.length === 0) break;
+
+    const { count } = await store.updateMany({
+      where: { id: { in: keys }, purgedAt: null },
+      data: {
+        note: null,
+        fileUrl: null,
+        fileName: null,
+        fileType: null,
+        purgedAt: now,
+      },
+    });
+    total += count;
+    if (rows.length < batchSize || count === 0) break;
+  }
+  return total;
 }
 
 async function deleteInBatches(
@@ -116,7 +198,7 @@ export async function cleanupExpiredAuthRows(
   const successCutoff = new Date(now.getTime() - successDays * MS_PER_DAY);
   const deadLetterCutoff = new Date(now.getTime() - deadLetterDays * MS_PER_DAY);
 
-  const targets = {
+  const targets: Record<keyof CleanupResult, Promise<number>> = {
     nonces: deleteInBatches(
       stores.authNonce,
       { expiresAt: { lt: now } },
@@ -152,6 +234,13 @@ export async function cleanupExpiredAuthRows(
       batchSize,
       maxBatches,
     ),
+    disputeEvidencePurged: stores.disputeEvidence
+      ? purgeExpiredDisputeEvidence(stores.disputeEvidence, now, {
+          retentionDays: options.disputeEvidenceRetentionDays,
+          batchSize,
+          maxBatches,
+        })
+      : Promise.resolve(0),
   };
 
   const entries = Object.entries(targets) as Array<
@@ -165,13 +254,16 @@ export async function cleanupExpiredAuthRows(
     verificationTokens: 0,
     webhookSuccess: 0,
     webhookDeadLetters: 0,
+    ...(stores.disputeEvidence ? { disputeEvidencePurged: 0 } : {}),
   };
 
   let firstError: unknown = null;
   settled.forEach((outcome, index) => {
     const [name] = entries[index];
     if (outcome.status === "fulfilled") {
-      result[name] = outcome.value;
+      if (name !== "disputeEvidencePurged" || stores.disputeEvidence) {
+        result[name] = outcome.value;
+      }
     } else if (firstError === null) {
       firstError = outcome.reason;
     }
@@ -183,9 +275,10 @@ export async function cleanupExpiredAuthRows(
     verificationTokens: "email_verification_token",
     webhookSuccess: "webhook_delivery_success",
     webhookDeadLetters: "webhook_delivery_dead_letter",
+    disputeEvidencePurged: "dispute_evidence_purged",
   };
   for (const key of Object.keys(result) as Array<keyof CleanupResult>) {
-    recordCleanupDeletedRows(metricTarget[key], result[key]);
+    recordCleanupDeletedRows(metricTarget[key], result[key] ?? 0);
   }
 
   if (firstError !== null) throw firstError;
@@ -199,6 +292,7 @@ export interface CleanupJobOptions {
   batchSize?: number;
   webhookSuccessRetentionDays?: number;
   webhookDeadLetterRetentionDays?: number;
+  disputeEvidenceRetentionDays?: number;
   /** Leader check for multi-replica deployments. A false result skips the sweep. */
   isLeader?: () => boolean | Promise<boolean>;
   log?: (message: string) => void;
@@ -218,7 +312,8 @@ function cleanupTotal(result: CleanupResult): number {
     result.sessions +
     result.verificationTokens +
     result.webhookSuccess +
-    result.webhookDeadLetters
+    result.webhookDeadLetters +
+    (result.disputeEvidencePurged ?? 0)
   );
 }
 
@@ -250,6 +345,7 @@ export function startCleanupJob(options: CleanupJobOptions): CleanupJob {
         batchSize: options.batchSize,
         webhookSuccessRetentionDays: options.webhookSuccessRetentionDays,
         webhookDeadLetterRetentionDays: options.webhookDeadLetterRetentionDays,
+        disputeEvidenceRetentionDays: options.disputeEvidenceRetentionDays,
       });
       if (cleanupTotal(result) > 0) {
         log(

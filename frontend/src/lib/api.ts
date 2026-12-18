@@ -1268,6 +1268,9 @@ export interface DisputeEvidenceApi {
   fileSize: number | null;
   fileType: string | null;
   checksum?: string | null;
+  contentHash?: string | null;
+  contentBytes?: number | null;
+  purgedAt?: string | null;
   hasInlineContent?: boolean;
   /** Authorized endpoint that serves this item's inline bytes on demand. */
   contentUrl?: string | null;

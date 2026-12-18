@@ -487,23 +487,25 @@ usersRouter.get("/me/export", requireAuth, async (_req, res, next) => {
     });
     if (!user) throw new AppError(404, "User not found");
 
-    const jobIds = [
-      ...user.jobsAsClient.map((j) => j.id),
-      ...user.jobsAsFreelancer.map((j) => j.id),
-    ];
-
-    const relatedMessages = await prisma.message.findMany({
-      where: {
-        OR: [
-          { senderId: user.id },
-          ...(jobIds.length > 0 ? [{ jobId: { in: jobIds } }] : []),
-        ],
-      },
+    // Export only messages authored by the requesting user (issue #537).
+    // Never include counterparty messages or other participants' PII.
+    const authoredMessages = await prisma.message.findMany({
+      where: { senderId: user.id },
       orderBy: { createdAt: "asc" },
-      include: {
-        sender: { select: { stellarAddress: true, displayName: true } },
+      select: {
+        id: true,
+        jobId: true,
+        senderId: true,
+        body: true,
+        createdAt: true,
+        readAt: true,
       },
     });
+
+    const sanitizeJobForClient = ({ freelancerId: _freelancerId, ...rest }: typeof user.jobsAsClient[number]) => rest;
+    const sanitizeJobForFreelancer = ({ clientId: _clientId, ...rest }: typeof user.jobsAsFreelancer[number]) => rest;
+    const sanitizeRatingGiven = ({ rateeId: _rateeId, ...rest }: typeof user.ratingsGiven[number]) => rest;
+    const sanitizeRatingReceived = ({ raterId: _raterId, ...rest }: typeof user.ratingsReceived[number]) => rest;
 
     // Audit logging for data privacy request
     console.info(
@@ -526,15 +528,22 @@ usersRouter.get("/me/export", requireAuth, async (_req, res, next) => {
         createdAt: user.createdAt,
       },
       jobs: {
-        asClient: user.jobsAsClient,
-        asFreelancer: user.jobsAsFreelancer,
+        asClient: user.jobsAsClient.map(sanitizeJobForClient),
+        asFreelancer: user.jobsAsFreelancer.map(sanitizeJobForFreelancer),
       },
       proposals: user.proposals,
-      messages: relatedMessages,
+      messages: authoredMessages.map((msg) => ({
+        id: msg.id,
+        jobId: msg.jobId,
+        senderId: msg.senderId,
+        body: msg.body,
+        createdAt: msg.createdAt,
+        readAt: msg.readAt,
+      })),
       deliverables: user.uploadedDeliverables,
       ratings: {
-        given: user.ratingsGiven,
-        received: user.ratingsReceived,
+        given: user.ratingsGiven.map(sanitizeRatingGiven),
+        received: user.ratingsReceived.map(sanitizeRatingReceived),
       },
       savedJobs: user.savedJobs,
       notifications: user.notifications,

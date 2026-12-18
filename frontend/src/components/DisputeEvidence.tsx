@@ -290,7 +290,21 @@ export default function DisputeEvidence({
                       {shortAddress(entry.author?.stellarAddress ?? "")}
                     </code>{" "}
                     · <time dateTime={entry.createdAt}>{formatDate(entry.createdAt)}</time>
+                    {(entry.checksum || entry.contentHash) && (
+                      <>
+                        {" "}
+                        ·{" "}
+                        <code title={`SHA-256: ${entry.checksum ?? entry.contentHash}`}>
+                          sha256:{(entry.checksum ?? entry.contentHash ?? "").slice(0, 12)}…
+                        </code>
+                      </>
+                    )}
                   </p>
+                  {entry.purgedAt && (
+                    <p className="muted" data-testid="evidence-purged">
+                      Content purged per retention policy on {formatDate(entry.purgedAt)}.
+                    </p>
+                  )}
                   {entry.note && <p>{entry.note}</p>}
                   {entry.fileName && entry.hasInlineContent && !entry.fileUrl && (
                     <p>

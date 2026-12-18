@@ -121,6 +121,7 @@ const baseSchema = z.object({
   CLEANUP_BATCH_SIZE: z.coerce.number().int().positive().default(500),
   WEBHOOK_DELIVERY_SUCCESS_RETENTION_DAYS: z.coerce.number().int().nonnegative().default(30),
   WEBHOOK_DELIVERY_DEAD_LETTER_RETENTION_DAYS: z.coerce.number().int().nonnegative().default(90),
+  DISPUTE_EVIDENCE_RETENTION_DAYS: z.coerce.number().int().nonnegative().default(90),
   // Historical job archival scheduler (issue #553; 0 disables the worker)
   ARCHIVE_INTERVAL_MS: z.coerce.number().int().min(0).default(0),
   ARCHIVE_RETENTION_DAYS: z.coerce.number().int().positive().default(365),

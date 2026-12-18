@@ -41,6 +41,10 @@ const db = vi.hoisted(() => {
       count: vi.fn(),
       aggregate: vi.fn(),
     },
+    disputeEvidenceAccessLog: {
+      create: vi.fn(),
+      findMany: vi.fn(),
+    },
     user: { findUnique: vi.fn() },
     $executeRaw: vi.fn(),
   };
@@ -92,6 +96,10 @@ beforeEach(() => {
   db.disputeEvidence.findFirst.mockReset();
   db.disputeEvidence.count.mockReset();
   db.disputeEvidence.aggregate.mockReset();
+  db.disputeEvidenceAccessLog.create.mockReset();
+  db.disputeEvidenceAccessLog.findMany.mockReset();
+  db.disputeEvidenceAccessLog.create.mockResolvedValue({ id: "log_1" });
+  db.disputeEvidenceAccessLog.findMany.mockResolvedValue([]);
   db.$executeRaw.mockReset();
   db.$executeRaw.mockResolvedValue(0);
   db.$transaction.mockReset();
@@ -451,6 +459,8 @@ describe("POST /api/disputes/:id/evidence", () => {
         fileSize: null,
         fileType: null,
         checksum: null,
+        contentHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+        contentBytes: 26,
       },
       include: { author: { select: { stellarAddress: true, displayName: true } } },
     });
@@ -819,7 +829,14 @@ describe("evidence pagination and bounded metadata (#517)", () => {
     expect(await res.text()).toBe("hello");
     expect(db.disputeEvidence.findFirst).toHaveBeenCalledWith({
       where: { id: "evidence_1", disputeId: "dispute_1" },
-      select: { id: true, fileUrl: true, fileType: true, fileName: true },
+      select: {
+        id: true,
+        fileUrl: true,
+        fileType: true,
+        fileName: true,
+        checksum: true,
+        purgedAt: true,
+      },
     });
   });
 
@@ -932,5 +949,134 @@ describe("dispute approvals and economics (#519, #520)", () => {
     const failed = await fetch(`${baseUrl}/api/disputes/economics`);
     expect(failed.status).toBe(502);
     expect(((await failed.json()) as any).error.code).toBe("ESCROW_ECONOMICS_READ_FAILED");
+  });
+});
+
+describe("dispute evidence integrity, access logging, and retention (#534)", () => {
+  it("computes and stores contentHash and contentBytes on upload", async () => {
+    db.dispute.findUnique.mockResolvedValue({
+      id: "dispute_1",
+      onChainId: 1n,
+      status: "RAISED",
+      job: {
+        client: { stellarAddress: CLIENT },
+        freelancer: { stellarAddress: FREELANCER },
+      },
+    });
+    db.disputeEvidence.create.mockImplementation(async ({ data }: any) => ({
+      id: "ev_hash_1",
+      disputeId: data.disputeId,
+      note: data.note,
+      fileName: data.fileName,
+      fileUrl: data.fileUrl,
+      fileSize: data.fileSize,
+      fileType: data.fileType,
+      checksum: data.checksum,
+      contentHash: data.contentHash,
+      contentBytes: data.contentBytes,
+      purgedAt: null,
+      createdAt: new Date("2026-12-18T00:00:00.000Z"),
+      author: { stellarAddress: CLIENT, displayName: "Client" },
+    }));
+
+    const res = await request("POST", "/dispute_1/evidence", CLIENT, {
+      note: "Contract milestone delivery proof",
+    });
+
+    expect(res.status).toBe(201);
+    expect(res.body.evidence.contentHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(res.body.evidence.contentBytes).toBe(
+      Buffer.byteLength("Contract milestone delivery proof", "utf8"),
+    );
+  });
+
+  it("detects tampering on content download when checksum mismatches", async () => {
+    db.dispute.findUnique.mockResolvedValue({
+      id: "dispute_1",
+      onChainId: 1n,
+      status: "RAISED",
+      job: {
+        client: { stellarAddress: CLIENT },
+        freelancer: { stellarAddress: FREELANCER },
+      },
+    });
+    db.disputeEvidence.findFirst.mockResolvedValue({
+      id: "ev_tamper",
+      fileUrl: "data:text/plain;base64,dGFtcGVyZWQ=", // "tampered"
+      fileType: "text/plain",
+      fileName: "proof.txt",
+      checksum: "0".repeat(64),
+      purgedAt: null,
+    });
+
+    const res = await request("GET", "/dispute_1/evidence/ev_tamper/content", CLIENT);
+    expect(res.status).toBe(500);
+    expect(res.body.error.code).toBe("EVIDENCE_INTEGRITY_MISMATCH");
+  });
+
+  it("returns 410 EVIDENCE_PURGED when evidence content has been purged", async () => {
+    db.dispute.findUnique.mockResolvedValue({
+      id: "dispute_1",
+      onChainId: 1n,
+      status: "RESOLVED",
+      job: {
+        client: { stellarAddress: CLIENT },
+        freelancer: { stellarAddress: FREELANCER },
+      },
+    });
+    db.disputeEvidence.findFirst.mockResolvedValue({
+      id: "ev_purged",
+      fileUrl: null,
+      fileType: null,
+      fileName: null,
+      checksum: "a".repeat(64),
+      purgedAt: new Date("2026-12-18T00:00:00.000Z"),
+    });
+
+    const res = await request("GET", "/dispute_1/evidence/ev_purged/content", CLIENT);
+    expect(res.status).toBe(410);
+    expect(res.body.error.code).toBe("EVIDENCE_PURGED");
+  });
+
+  it("records access logs on list and download and restricts log reads to parties/arbitrators", async () => {
+    db.dispute.findUnique.mockResolvedValue({
+      id: "dispute_1",
+      onChainId: 1n,
+      status: "RAISED",
+      job: {
+        client: { stellarAddress: CLIENT },
+        freelancer: { stellarAddress: FREELANCER },
+      },
+    });
+    db.disputeEvidence.findMany.mockResolvedValue([]);
+
+    const listRes = await request("GET", "/dispute_1/evidence", CLIENT);
+    expect(listRes.status).toBe(200);
+    expect(db.disputeEvidenceAccessLog.create).toHaveBeenCalledWith({
+      data: {
+        disputeId: "dispute_1",
+        evidenceId: null,
+        actorAddress: CLIENT,
+        action: "LIST",
+      },
+    });
+
+    const strangerLogs = await request("GET", "/dispute_1/evidence/access-logs", STRANGER);
+    expect(strangerLogs.status).toBe(403);
+
+    db.disputeEvidenceAccessLog.findMany.mockResolvedValue([
+      {
+        id: "log_1",
+        disputeId: "dispute_1",
+        evidenceId: null,
+        actorAddress: CLIENT,
+        action: "LIST",
+        createdAt: new Date("2026-12-18T00:00:00.000Z"),
+      },
+    ]);
+    const partyLogs = await request("GET", "/dispute_1/evidence/access-logs", FREELANCER);
+    expect(partyLogs.status).toBe(200);
+    expect(partyLogs.body.logs).toHaveLength(1);
+    expect(partyLogs.body.logs[0].action).toBe("LIST");
   });
 });

@@ -243,6 +243,9 @@ const disputeEvidence = registry.register(
     fileSize: z.number().int().nullable(),
     fileType: z.string().nullable(),
     checksum: z.string().nullable(),
+    contentHash: z.string().nullable().optional(),
+    contentBytes: z.number().int().nullable().optional(),
+    purgedAt: z.string().datetime().nullable().optional(),
     hasInlineContent: z.boolean(),
     contentUrl: z.string().nullable(),
     createdAt: z.string().datetime(),
@@ -1378,6 +1381,39 @@ registry.registerPath({
   },
   responses: {
     200: { description: "Raw attachment bytes" },
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/disputes/{id}/evidence/access-logs",
+  tags: ["Disputes"],
+  summary: "List audit log entries for dispute evidence reads and downloads",
+  description:
+    "Restricted to the job's client, freelancer, and configured arbitrators. Returns actor address, action, evidenceId, and timestamp without exposing evidence payloads.",
+  security: auth,
+  request: {
+    params: z.object({ id: z.string() }),
+  },
+  responses: {
+    200: json(
+      z.object({
+        logs: z.array(
+          z.object({
+            id: z.string(),
+            disputeId: z.string(),
+            evidenceId: z.string().nullable(),
+            actorAddress: z.string(),
+            action: z.string(),
+            createdAt: z.string().datetime(),
+          }),
+        ),
+      }),
+      "Recent evidence access log entries",
+    ),
     401: errors[401],
     403: errors[403],
     404: errors[404],
