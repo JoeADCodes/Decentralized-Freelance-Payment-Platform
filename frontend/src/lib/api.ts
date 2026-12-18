@@ -14,7 +14,9 @@
  *   on every unread refresh. See the comment on the cache below.
  */
 
-export const API_BASE_URL = import.meta.env.VITE_API_URL ?? "http://localhost:3000";
+import { getFrontendConfig } from "./config";
+
+export const API_BASE_URL = getFrontendConfig().apiBaseUrl;
 
 import { instrumentedFetch } from "./webVitals";
 import {
@@ -407,6 +409,12 @@ export interface ProposalApi {
 export interface DeliverableApi {
   id: string;
   milestoneId: string;
+  version?: number;
+  status?: "CURRENT" | "SUPERSEDED";
+  replacesId?: string | null;
+  replacedAt?: string | null;
+  replaces?: { id: string; version: number; fileName: string } | null;
+  replacedBy?: { id: string; version: number; fileName: string; createdAt: string } | null;
   fileName: string;
   fileUrl: string;
   fileSize?: number | null;
@@ -429,6 +437,14 @@ export interface JobMilestoneApi {
   releasedAt?: string | null;
   /** Amount released so far for partial releases (issue #175). */
   releasedAmount?: string | number;
+  /** Amount already paid to the freelancer before a reclaim or dispute split. */
+  preResolutionReleasedAmount?: string | null;
+  /** Explicit refund/reclaim flags when provided by the backend. */
+  refunded?: boolean | null;
+  reclaimed?: boolean | null;
+  /** Per-event settlement ledger rows distinguishing release vs reclaim (#527). */
+  releases?: Array<{ action: string; amountBaseUnits: string | number }>;
+  milestoneReleases?: Array<{ action: string; amountBaseUnits: string | number }>;
   /** Deliverable files a freelancer attached (issue #65). */
   deliverables?: DeliverableApi[];
 }
@@ -453,6 +469,7 @@ export interface JobApi {
   verifiedAt?: string | null;
   /** ISO timestamp the off-chain record was created; used to order history. */
   createdAt?: string;
+  expiresAt?: string | null;
   client?: { stellarAddress: string; displayName?: string | null } | null;
   freelancer?: { stellarAddress: string } | null;
   /** Present on the list/detail responses; used by the activity summary (#73). */
@@ -468,6 +485,11 @@ export interface JobDisputeSummaryApi {
   id: string;
   onChainId: string | number | null;
   status: string;
+  clientShare?: string | null;
+  freelancerShare?: string | null;
+  clientShareBaseUnits?: string | null;
+  freelancerShareBaseUnits?: string | null;
+  priorReleasedBaseUnits?: string | null;
   reason: string;
   createdAt?: string;
 }
@@ -1753,6 +1775,40 @@ export async function uploadJobMilestoneDeliverable(
   return (await res.json()) as DeliverableApi;
 }
 
+/** Replace an existing current deliverable on a milestone by job id and index (#523). */
+export async function replaceJobMilestoneDeliverable(
+  jobId: string,
+  milestoneIndex: number,
+  deliverableId: string,
+  input: {
+    fileName: string;
+    fileUrl: string;
+    fileSize?: number;
+    fileType?: string;
+    description?: string;
+    expectedVersion?: number;
+  },
+  token: string,
+  options?: { signal?: AbortSignal },
+): Promise<DeliverableApi> {
+  const res = await apiFetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/milestones/${milestoneIndex}/deliverables/${encodeURIComponent(deliverableId)}/replace`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    },
+    token,
+  );
+  if (!res.ok) throw await parseApiError(res, `Could not replace deliverable (HTTP ${res.status})`);
+  return (await res.json()) as DeliverableApi;
+}
+
 /** Fetch a milestone's deliverables by milestone id. */
 export async function fetchMilestoneDeliverables(
   milestoneId: string,
@@ -1862,6 +1918,64 @@ export async function verifyJob(
   );
   if (!res.ok) throw await parseApiError(res, `Could not update verification status (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
+}
+
+/** One open dispute returned by the arbitrator work queue (#528). */
+export interface ArbitratorQueueItemApi {
+  id: string;
+  onChainId: string | number | null;
+  jobId: string;
+  raisedByAddress: string;
+  reason: string;
+  status: string;
+  createdAt: string;
+  activeApprovalCount: number;
+  callerHasApproved: boolean;
+  job: {
+    id: string;
+    title: string;
+    escrowId: string | number | null;
+    asset: string;
+    totalAmount: string | number;
+    status: string;
+    client?: { stellarAddress: string; displayName?: string | null } | null;
+    freelancer?: { stellarAddress: string; displayName?: string | null } | null;
+  };
+}
+
+export interface ArbitratorQueueResponseApi {
+  data: ArbitratorQueueItemApi[];
+  pagination: {
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+    hasMore: boolean;
+  };
+  panelVersion: number | null;
+  threshold: number | null;
+}
+
+/** Fetch open disputes assigned to the active arbitrator panel (#528). */
+export async function fetchArbitratorQueue(
+  publicKey: string,
+  options: { status?: "RAISED" | "UNDER_REVIEW"; page?: number; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<ArbitratorQueueResponseApi> {
+  const params = new URLSearchParams();
+  if (options.status) params.set("status", options.status);
+  if (options.page) params.set("page", String(options.page));
+  if (options.limit) params.set("limit", String(options.limit));
+  const qs = params.toString();
+  const res = await apiFetchWithAuth(
+    publicKey,
+    `${API_BASE_URL}/api/disputes/queue${qs ? `?${qs}` : ""}`,
+    { signal },
+  );
+  if (!res.ok) {
+    throw await parseApiError(res, `Could not load arbitrator queue (HTTP ${res.status})`);
+  }
+  return (await res.json()) as ArbitratorQueueResponseApi;
 }
 
 

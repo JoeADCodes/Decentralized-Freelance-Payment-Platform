@@ -14,6 +14,8 @@ COPY . .
 # in XLM. docker-compose.yml forwards all of them from the shell.
 ARG VITE_NETWORK=testnet
 ARG VITE_API_URL=
+ARG VITE_SOROBAN_RPC_URL=
+ARG VITE_HORIZON_URL=
 ARG VITE_ESCROW_CONTRACT_ID=CALNRFGMUI7MLNLWO445U2BSDENF6DENURHXXFFRT6PV5GSOQX7GZGP7
 ARG VITE_DISPUTE_CONTRACT_ID=CB24TF5GPP7EA6VWK4KZWBHHSY6FWNV3DKOGSZSDK347EODGGNPN7IMF
 ARG VITE_REPUTATION_CONTRACT_ID=CA5GXR4LVH5DYGB2RZDFAM3VNJW6LQ5EKUKURSLZBJGAH7LFJAOHKSET
@@ -26,6 +28,8 @@ ARG VITE_READONLY_SOURCE=
 ARG VITE_SENTRY_DSN=
 ENV VITE_NETWORK=$VITE_NETWORK \
     VITE_API_URL=$VITE_API_URL \
+    VITE_SOROBAN_RPC_URL=$VITE_SOROBAN_RPC_URL \
+    VITE_HORIZON_URL=$VITE_HORIZON_URL \
     VITE_ESCROW_CONTRACT_ID=$VITE_ESCROW_CONTRACT_ID \
     VITE_DISPUTE_CONTRACT_ID=$VITE_DISPUTE_CONTRACT_ID \
     VITE_REPUTATION_CONTRACT_ID=$VITE_REPUTATION_CONTRACT_ID \
@@ -34,7 +38,7 @@ ENV VITE_NETWORK=$VITE_NETWORK \
     VITE_READONLY_SOURCE=$VITE_READONLY_SOURCE \
     VITE_SENTRY_DSN=$VITE_SENTRY_DSN
 
-RUN npm run build
+RUN npm run build && node scripts/generate-nginx-conf.mjs nginx.conf /tmp/nginx.conf
 
 # Unprivileged nginx (runs as `nginx`, uid 101): pid file and temp paths live
 # under /tmp and the master process never holds root, so a bug in a request
@@ -43,7 +47,7 @@ RUN npm run build
 # port mapping in docker-compose.yml.
 FROM nginxinc/nginx-unprivileged:alpine
 COPY --from=builder --chown=nginx:nginx /app/dist /usr/share/nginx/html
-COPY --chown=nginx:nginx nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=builder --chown=nginx:nginx /tmp/nginx.conf /etc/nginx/conf.d/default.conf
 # Stated explicitly (not just inherited from the base image) so the intent is
 # visible — and testable — right here.
 USER nginx

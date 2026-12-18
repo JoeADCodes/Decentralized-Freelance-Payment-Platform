@@ -95,6 +95,12 @@ jobs:
       - name: Build wasm
         run: stellar contract build
 
+      - name: Upload contract wasm artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: contracts-wasm
+          path: contracts/target/wasm32v1-none/release/*.wasm
+
       # Soroban enforces a 64 KB (65 536 byte) compressed contract limit.
       # Fail fast here rather than discovering the overage at mainnet deploy.
       - name: Check wasm binary sizes (≤ 64 KB compressed)
@@ -312,4 +318,48 @@ jobs:
         run: |
           cargo install cargo-audit --locked
           cargo audit
+
+  e2e:
+    name: E2E – Soroban contracts & indexer lifecycle
+    needs: [contracts]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      stellar-standalone:
+        image: stellar/quickstart:testing
+        ports:
+          - 8000:8000
+        options: >-
+          --health-cmd "curl -sf http://localhost:8000/soroban/rpc -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getHealth\"}' -H 'Content-Type: application/json' || exit 1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+        env:
+          NETWORK: standalone
+    env:
+      SOROBAN_RPC_URL: http://localhost:8000/soroban/rpc
+      FRIENDBOT_URL: http://localhost:8000/friendbot
+      E2E_REQUIRE_LIVE: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Download contract wasm artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: contracts-wasm
+          path: contracts/target/wasm32v1-none/release
+
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npm run test:e2e
 

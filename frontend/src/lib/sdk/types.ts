@@ -81,11 +81,18 @@ export interface CreateArgsInput {
   token: string;
   milestones: MilestoneArg[];
   expiry: bigint;
+  decimals?: number;
 }
 
 export interface UpdateMilestonesArgsInput {
   escrowId: bigint;
   milestones: MilestoneArg[];
+  decimals?: number;
+}
+
+export interface PendingContractChange {
+  newContract: string;
+  effectiveAt: bigint;
 }
 
 export type MilestoneBatchOp =

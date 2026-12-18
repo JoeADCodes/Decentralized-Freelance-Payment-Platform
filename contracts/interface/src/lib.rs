@@ -45,6 +45,11 @@ pub struct Milestone {
     /// milestone once the escrow-level `expiry` passes. The two deadlines are
     /// deliberately independent — the milestone deadline gates one milestone,
     /// the escrow expiry gates the whole escrow.
+    ///
+    /// `create` and `update_milestones` reject a non-zero deadline that is not
+    /// after the current ledger time or is later than the escrow `expiry`
+    /// (`InvalidMilestoneDeadline`), so an accepted deadline always falls
+    /// inside the window in which `reclaim_milestone` can become eligible.
     pub deadline: u64,
 }
 
@@ -109,6 +114,9 @@ pub enum EscrowError {
     NoDisputeBond = 26,
     /// The token delivered less or more than the amount transferred.
     UnsupportedToken = 27,
+    /// A non-zero milestone deadline must be in the future and no later than
+    /// the escrow expiry.
+    InvalidMilestoneDeadline = 28,
 }
 
 // ---------------------------------------------------------------------------

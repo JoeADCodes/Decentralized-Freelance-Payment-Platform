@@ -180,7 +180,7 @@ Data fields are listed in declaration order (map keys are field-name symbols).
 
 | Rust type | topic0 (`Symbol`) | topic1 (`#[topic]`) | data fields | Trigger / state transition |
 |-----------|-------------------|---------------------|-------------|----------------------------|
-| `Raised` | `raised` | `escrow_id: u64` | `dispute_id: u64`, `raised_by: Address` | `raise` — party raises a dispute against an escrow whose status is `Disputed`; creates the dispute in `Raised` state and keys it by `(escrow_contract, escrow_id)` so the same escrow id in another escrow contract does not collide. |
+| `Raised` | `raised` | `escrow_id: u64` | `dispute_id: u64`, `raised_by: Address`, `reason: String` | `raise` — party raises a dispute against an escrow whose status is `Disputed`; creates the dispute in `Raised` state and keys it by `(escrow_contract, escrow_id)` so the same escrow id in another escrow contract does not collide. |
 | `Approved` | `approved` | `dispute_id: u64` | `escrow_id: u64`, `arbitrator: Address`, `panel_version: u32`, `client_share: i128`, `freelancer_share: i128` | `approve` — panel arbitrator records a vote for a proposed split under the current `panel_version` (re-voting replaces that arbitrator's vote for the same key). The first accepted approval moves the dispute `Raised` → `UnderReview`; later approvals keep it `UnderReview`. The indexer upserts it into `DisputeApproval`, deduplicated by `(dispute, panel_version, arbitrator)`. |
 | `DisputeResolved` | `dispute_resolved` | `escrow_id: u64` | `dispute_id: u64`, `client_share: i128`, `freelancer_share: i128` | `arbitrate` — final threshold approval met and `escrow.resolve` succeeds; dispute `Raised`/`UnderReview` → `Resolved`, escrow `Disputed` → `Completed`. Held funds are distributed in `escrow.resolve` (emits escrow `Resolved` + optional `DisputeBondRefunded`). |
 | `ThresholdUpdated` | `threshold_updated` | `admin: Address` | `old_threshold: u32`, `new_threshold: u32` | `set_threshold` — admin updates the panel approval threshold; validated to `1..=panel.len()`. |
@@ -229,6 +229,16 @@ is `CodeUpdated`.
 - Event decoder and known-event list: `backend/src/lib/events.ts`
   (`KNOWN_EVENTS`); topic mapping: `EVENT_TOPIC_FIELDS` in
   `backend/src/indexer.ts`.
+- `ChainEvent` audit persistence (#530): `buildChainEvent` persists
+  escrow-scoped events (`escrowId`), dispute-scoped events (`disputeId`,
+  e.g. `approved` votes without `escrow_id`), and governance/configuration
+  events (`CONFIG_AUDIT_EVENTS`, e.g. `threshold_updated`, `arbitrator_added`,
+  `arbitrator_removed`, `dispute_contract_updated`, `code_updated`,
+  `paused`/`unpaused`) with `contractId` and typed JSON `payload`. Escrow
+  receipts (`GET /api/escrow/:escrowId/receipt`) and authorized dispute audit
+  feeds (`GET /api/disputes/:id/events`) surface these records while
+  user transaction feeds (`GET /api/users/:address/transactions`) remain
+  scoped to the user's `escrowId`s.
 - Contract event assertions: `contracts/escrow/src/test.rs`,
   `contracts/dispute/src/test.rs`, and `contracts/reputation/src/test.rs` assert
   emitted topic/data payloads alongside state transitions.

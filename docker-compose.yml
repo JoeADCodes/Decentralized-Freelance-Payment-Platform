@@ -92,8 +92,8 @@ services:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/freelance_stellar
       # Dev-only placeholder. Must be >= 32 chars (enforced by the config schema).
       JWT_SECRET: dev-only-insecure-secret-change-me-please
-      STELLAR_NETWORK: testnet
-      SOROBAN_RPC_URL: https://soroban-testnet.stellar.org
+      STELLAR_NETWORK: ${STELLAR_NETWORK:-testnet}
+      SOROBAN_RPC_URL: ${SOROBAN_RPC_URL:-https://soroban-testnet.stellar.org}
       # Contract ids the indexer subscribes to. Without them startIndexer()
       # logs "No contract IDs configured" and the stack never syncs chain
       # state (issue #42). The defaults are the testnet deployment recorded in
@@ -124,6 +124,8 @@ services:
         # through the frontend container's nginx reverse proxy to http://backend:3000
         VITE_API_URL: ${VITE_API_URL:-}
         VITE_NETWORK: ${VITE_NETWORK:-testnet}
+        VITE_SOROBAN_RPC_URL: ${VITE_SOROBAN_RPC_URL:-}
+        VITE_HORIZON_URL: ${VITE_HORIZON_URL:-}
         VITE_ESCROW_CONTRACT_ID: ${VITE_ESCROW_CONTRACT_ID:-CALNRFGMUI7MLNLWO445U2BSDENF6DENURHXXFFRT6PV5GSOQX7GZGP7}
         VITE_DISPUTE_CONTRACT_ID: ${VITE_DISPUTE_CONTRACT_ID:-CB24TF5GPP7EA6VWK4KZWBHHSY6FWNV3DKOGSZSDK347EODGGNPN7IMF}
         VITE_REPUTATION_CONTRACT_ID: ${VITE_REPUTATION_CONTRACT_ID:-CA5GXR4LVH5DYGB2RZDFAM3VNJW6LQ5EKUKURSLZBJGAH7LFJAOHKSET}

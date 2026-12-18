@@ -146,6 +146,27 @@ export const indexerRetentionGapLedgers = new client.Gauge({
   registers: [register],
 });
 
+// Contract freshness & config sync observability (issue #541)
+export const contractFreshnessStatus = new client.Gauge({
+  name: "freelance_contract_freshness_status",
+  help: "Contract freshness and on-chain config sync status (1 = healthy/synced, 0 = stale/drifted/unverifiable)",
+  registers: [register],
+});
+
+export const contractConfigMismatchCount = new client.Gauge({
+  name: "freelance_contract_config_mismatch_count",
+  help: "Number of contract ID or on-chain configuration mismatches detected",
+  registers: [register],
+});
+
+export function setContractFreshnessMetrics(data: {
+  healthy: boolean;
+  mismatchCount: number;
+}): void {
+  contractFreshnessStatus.set(data.healthy ? 1 : 0);
+  contractConfigMismatchCount.set(Math.max(0, data.mismatchCount));
+}
+
 export function setReconciliationMetrics(data: {
   lastRunAt?: Date | string | number | null;
   mismatchCount?: number;

@@ -299,6 +299,77 @@ describe("chain event history (#72)", () => {
     expect(first?.id).toBe("5-funded-7");
     expect(second?.id).toBe(first?.id);
   });
+
+  it("persists dispute-scoped approved events without escrow_id (#530)", () => {
+    const approved: ContractEventLike = {
+      ...makeTopicEvent(
+        "approved",
+        99n,
+        {
+          arbitrator: Address.fromString(Keypair.random().publicKey()).toScVal(),
+          client_share: nativeToScVal(1_500_000n, { type: "i128" }),
+          freelancer_share: nativeToScVal(500_000n, { type: "i128" }),
+          approval_count: nativeToScVal(1, { type: "u32" }),
+        },
+        88,
+      ),
+      id: "evt-approved-99",
+      txHash: "b".repeat(64),
+    };
+
+    const row = buildChainEvent(approved, "approved", eventFields(approved));
+    expect(row).toMatchObject({
+      id: "evt-approved-99",
+      escrowId: null,
+      disputeId: 99n,
+      action: "approved",
+      amount: "2000000",
+      txHash: "b".repeat(64),
+      ledger: 88,
+    });
+    expect(row?.payload).toMatchObject({
+      dispute_id: "99",
+      client_share: "1500000",
+      freelancer_share: "500000",
+    });
+  });
+
+  it("persists governance and configuration events with contractId and payload (#530)", () => {
+    const admin = Keypair.random().publicKey();
+    const thresholdEvt: ContractEventLike = {
+      id: "evt-thresh-1",
+      ledger: 105,
+      contractId: "CDISPUTECONTRACT",
+      eventIndex: 2,
+      txHash: "c".repeat(64),
+      topic: [
+        xdr.ScVal.scvSymbol("threshold_updated"),
+        Address.fromString(admin).toScVal(),
+      ],
+      value: mapVal({
+        threshold: nativeToScVal(2, { type: "u32" }),
+        panel_version: nativeToScVal(3, { type: "u32" }),
+      }),
+    };
+
+    const row = buildChainEvent(thresholdEvt, "threshold_updated", eventFields(thresholdEvt));
+    expect(row).toMatchObject({
+      id: "evt-thresh-1",
+      escrowId: null,
+      disputeId: null,
+      contractId: "CDISPUTECONTRACT",
+      eventIndex: 2,
+      action: "threshold_updated",
+      amount: null,
+      txHash: "c".repeat(64),
+      ledger: 105,
+    });
+    expect(row?.payload).toMatchObject({
+      admin,
+      threshold: 2,
+      panel_version: 3,
+    });
+  });
 });
 
 describe("processContractEvents", () => {
@@ -1492,12 +1563,15 @@ describe("dispatchEvent", () => {
       makeStore([fakeJob()], ratings),
     );
 
-    expect(ratings).toEqual([
+    expect(ratings).toMatchObject([
       {
         jobId: "job_1",
         raterId: `user_${rater}`,
         rateeId: `user_${ratee}`,
         score: 4,
+        status: "CONFIRMED",
+        confirmedEventId: "evt-10",
+        confirmedLedger: 10,
       },
     ]);
   });
@@ -1621,6 +1695,9 @@ class FakeDisputeStore implements DisputeLifecycleStores {
   };
 
   dispute = {
+    findUnique: async ({ where }: { where: { jobId: string } }) => {
+      return this.disputes.get(where.jobId) ?? null;
+    },
     upsert: async ({
       where,
       create,
@@ -1777,6 +1854,51 @@ describe("dispute lifecycle events", () => {
       onChainId: 3n,
       reason: "Milestone never delivered",
     });
+  });
+
+  it("records the reason from the raised event when raised directly on-chain (#529)", async () => {
+    const db = new FakeDisputeStore();
+    db.seedJob(7n);
+
+    await handleRaised(db, { ...raised(), reason: "Direct wallet dispute" });
+
+    expect(db.disputeRows()).toHaveLength(1);
+    expect(db.disputeRows()[0]).toMatchObject({
+      onChainId: 3n,
+      reason: "Direct wallet dispute",
+      status: "RAISED",
+    });
+  });
+
+  it("falls back to on-chain dispute lookup when a legacy raised event omits reason (#529)", async () => {
+    const db = new FakeDisputeStore();
+    db.seedJob(7n);
+
+    await handleRaised(db, raised(), null, async (id) =>
+      id === 3n ? "Reason fetched from chain" : null,
+    );
+
+    expect(db.disputeRows()).toHaveLength(1);
+    expect(db.disputeRows()[0]).toMatchObject({
+      onChainId: 3n,
+      reason: "Reason fetched from chain",
+      status: "RAISED",
+    });
+  });
+
+  it("does not overwrite an existing non-empty off-chain reason, but backfills a blank one on replay (#529)", async () => {
+    const db = new FakeDisputeStore();
+    db.seedJob(7n);
+    db.seedIntentRow(7n, "Authoritative off-chain reason");
+
+    await handleRaised(db, { ...raised(), reason: "Different event reason" });
+    expect(db.disputeRows()[0].reason).toBe("Authoritative off-chain reason");
+
+    const dbBlank = new FakeDisputeStore();
+    dbBlank.seedJob(7n);
+    dbBlank.seedIntentRow(7n, "");
+    await handleRaised(dbBlank, { ...raised(), reason: "Backfilled on replay" });
+    expect(dbBlank.disputeRows()[0].reason).toBe("Backfilled on replay");
   });
 
   it("closes an UNDER_REVIEW dispute too (an arbitrator had started)", async () => {

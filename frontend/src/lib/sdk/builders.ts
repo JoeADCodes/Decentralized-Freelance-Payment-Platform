@@ -1,90 +1,72 @@
 import type { xdr } from "@stellar/stellar-sdk";
-import { scAddress, scI128, scString, scU32, scU64, milestonesToScVal } from "./scval";
+import {
+  scAddress,
+  scAddressVec,
+  scBytesN32,
+  scI128,
+  scString,
+  scU32,
+  scU64,
+  milestonesToScVal,
+} from "./scval";
 import type { CreateArgsInput, UpdateMilestonesArgsInput } from "./types";
 
-/** i128 bounds for contract monetary arguments. */
 const I128_MIN = -(1n << 127n);
 const I128_MAX = (1n << 127n) - 1n;
+const DECIMAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 
 /**
- * Strictly parse a monetary amount into base units (bigint) for ScVal encoding.
+ * Strictly parse a monetary amount into base units (i128) using the asset's
+ * decimal precision. Accepts bigint base units, or decimal strings (never JS
+ * numbers, which lose precision above 2^53 and can silently round).
  *
- * Accepts either:
- *  - a `bigint` already expressed in base units, or
- *  - a decimal string (e.g. "12.3456789") scaled by `decimals`.
- *
- * JS `number` inputs are rejected because they cannot represent large or
- * high-precision amounts without silent loss. Scientific notation, extra
- * fractional digits, negative/zero (when disallowed) and out-of-range i128
- * values are rejected with clear errors.
+ * Rejects scientific notation, extra fractional digits, and out-of-range i128.
  */
 export function parseAmountToBaseUnits(
   amount: bigint | string,
   decimals: number,
-  options: { allowZero?: boolean; allowNegative?: boolean } = {},
 ): bigint {
-  const { allowZero = false, allowNegative = false } = options;
-
-  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) {
-    throw new Error(`Invalid asset decimals: ${decimals}`);
-  }
-
-  let baseUnits: bigint;
-
   if (typeof amount === "bigint") {
-    baseUnits = amount;
-  } else if (typeof amount === "string") {
-    const trimmed = amount.trim();
-    if (trimmed.length === 0) {
-      throw new Error("Amount is required");
-    }
-    if (/[eE]/.test(trimmed)) {
-      throw new Error(`Scientific notation is not allowed for amounts: "${amount}"`);
-    }
-    const match = /^([+-])?(\d+)(?:\.(\d+))?$/.exec(trimmed);
-    if (!match) {
-      throw new Error(`Invalid amount format: "${amount}"`);
-    }
-    const [, sign, whole, frac = ""] = match;
-    if (frac.length > decimals) {
-      throw new Error(
-        `Amount "${amount}" has ${frac.length} fractional digits; asset supports at most ${decimals}`,
-      );
-    }
-    const paddedFrac = frac.padEnd(decimals, "0");
-    const digits = `${whole}${paddedFrac}`.replace(/^0+(?=\d)/, "");
-    baseUnits = BigInt(digits);
-    if (sign === "-") {
-      baseUnits = -baseUnits;
-    }
-  } else {
+    assertI128(amount);
+    return amount;
+  }
+  if (typeof amount !== "string") {
     throw new Error(
-      "Amount must be a decimal string or bigint base units; JS numbers are not accepted",
+      `Invalid amount: expected decimal string or bigint, got ${typeof amount}`,
     );
   }
-
-  if (baseUnits < 0n && !allowNegative) {
-    throw new Error("Amount must not be negative");
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 38) {
+    throw new Error(`Invalid asset decimals: ${decimals}`);
   }
-  if (baseUnits === 0n && !allowZero) {
-    throw new Error("Amount must be greater than zero");
+  const trimmed = amount.trim();
+  if (!DECIMAL_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid amount "${amount}": must be a plain decimal string (no scientific notation)`,
+    );
   }
-  if (baseUnits < I128_MIN || baseUnits > I128_MAX) {
-    throw new Error("Amount exceeds i128 contract bounds");
+  const negative = trimmed.startsWith("-");
+  const unsigned = negative ? trimmed.slice(1) : trimmed;
+  const [whole, frac = ""] = unsigned.split(".");
+  if (frac.length > decimals) {
+    throw new Error(
+      `Invalid amount "${amount}": exceeds ${decimals} decimal places`,
+    );
   }
-
-  return baseUnits;
+  const paddedFrac = frac.padEnd(decimals, "0");
+  const base = BigInt(whole + paddedFrac);
+  const result = negative ? -base : base;
+  assertI128(result);
+  return result;
 }
 
-/** Normalize a bigint monetary argument, rejecting out-of-range i128 values. */
-function requireI128(value: bigint, label: string): bigint {
-  if (typeof value !== "bigint") {
-    throw new Error(`${label} must be a bigint in base units`);
-  }
+function assertI128(value: bigint): void {
   if (value < I128_MIN || value > I128_MAX) {
-    throw new Error(`${label} exceeds i128 contract bounds`);
+    throw new Error(`Amount ${value.toString()} exceeds i128 bounds`);
   }
-  return value;
+}
+
+function toBaseUnits(amount: bigint | string, decimals: number): bigint {
+  return parseAmountToBaseUnits(amount, decimals);
 }
 
 /** `escrow.fund(escrow_id: u64)` */
@@ -100,23 +82,18 @@ export function buildReleaseMilestoneArgs(
   return [scU64(escrowId), scU32(milestoneIndex)];
 }
 
-/**
- * `escrow.release_partial(escrow_id: u64, milestone_index: u32, amount: i128)`
- *
- * `amount` must be provided as bigint base units (or a decimal string plus
- * `decimals`); JS numbers are rejected to avoid silent precision loss.
- */
+/** `escrow.release_partial(escrow_id: u64, milestone_index: u32, amount: i128)` */
 export function buildReleasePartialArgs(
   escrowId: number | bigint,
   milestoneIndex: number,
   amount: bigint | string,
-  decimals?: number,
+  decimals = 7,
 ): xdr.ScVal[] {
-  const baseUnits =
-    typeof amount === "string"
-      ? parseAmountToBaseUnits(amount, decimals ?? 7)
-      : requireI128(amount, "Release amount");
-  return [scU64(escrowId), scU32(milestoneIndex), scI128(baseUnits)];
+  return [
+    scU64(escrowId),
+    scU32(milestoneIndex),
+    scI128(toBaseUnits(amount, decimals)),
+  ];
 }
 
 /** `escrow.reclaim_expired(escrow_id: u64)` */
@@ -184,50 +161,201 @@ export function buildRaiseArgs(
 export function buildApproveArgs(
   disputeId: number | bigint,
   arbitrator: string,
-  clientShareBaseUnits: bigint,
-  freelancerShareBaseUnits: bigint,
+  clientShareBaseUnits: bigint | string,
+  freelancerShareBaseUnits: bigint | string,
+  decimals = 7,
 ): xdr.ScVal[] {
   return [
     scU64(disputeId),
     scAddress(arbitrator),
-    scI128(requireI128(clientShareBaseUnits, "Client share")),
-    scI128(requireI128(freelancerShareBaseUnits, "Freelancer share")),
+    scI128(toBaseUnits(clientShareBaseUnits, decimals)),
+    scI128(toBaseUnits(freelancerShareBaseUnits, decimals)),
   ];
 }
 
 /** `dispute.arbitrate(dispute_id: u64, client_share: i128, freelancer_share: i128)` */
 export function buildArbitrateArgs(
   disputeId: number | bigint,
-  clientShareBaseUnits: bigint,
-  freelancerShareBaseUnits: bigint,
+  clientShareBaseUnits: bigint | string,
+  freelancerShareBaseUnits: bigint | string,
+  decimals = 7,
 ): xdr.ScVal[] {
   return [
     scU64(disputeId),
-    scI128(requireI128(clientShareBaseUnits, "Client share")),
-    scI128(requireI128(freelancerShareBaseUnits, "Freelancer share")),
+    scI128(toBaseUnits(clientShareBaseUnits, decimals)),
+    scI128(toBaseUnits(freelancerShareBaseUnits, decimals)),
   ];
 }
 
-/**
- * `escrow.create(client: Address, freelancer: Address, token: Address, milestones: Vec<Milestone>, expiry: u64)`
- *
- * Milestone amounts must already be bigint base units; any JS number amount is
- * rejected by `milestonesToScVal` to prevent silent precision loss.
- */
+/** `escrow.create(client: Address, freelancer: Address, token: Address, milestones: Vec<Milestone>, expiry: u64)` */
 export function buildCreateArgs(input: CreateArgsInput): xdr.ScVal[] {
+  const decimals = input.decimals ?? 7;
+  const milestones = input.milestones.map((m) => ({
+    ...m,
+    amount: toBaseUnits(m.amount as bigint | string, decimals),
+  }));
   return [
     scAddress(input.client),
     scAddress(input.freelancer),
     scAddress(input.token),
-    milestonesToScVal(input.milestones),
+    milestonesToScVal(milestones),
     scU64(input.expiry),
   ];
 }
 
 /** `escrow.update_milestones(escrow_id: u64, milestones: Vec<Milestone>)` */
 export function buildUpdateMilestonesArgs(input: UpdateMilestonesArgsInput): xdr.ScVal[] {
+  const decimals = input.decimals ?? 7;
+  const milestones = input.milestones.map((m) => ({
+    ...m,
+    amount: toBaseUnits(m.amount as bigint | string, decimals),
+  }));
   return [
     scU64(input.escrowId),
-    milestonesToScVal(input.milestones),
+    milestonesToScVal(milestones),
   ];
+}
+
+/** `escrow.resolve(escrow_id: u64, client_share: i128, freelancer_share: i128)` */
+export function buildResolveArgs(
+  escrowId: number | bigint,
+  clientShare: bigint | string,
+  freelancerShare: bigint | string,
+  decimals = 7,
+): xdr.ScVal[] {
+  return [
+    scU64(escrowId),
+    scI128(toBaseUnits(clientShare, decimals)),
+    scI128(toBaseUnits(freelancerShare, decimals)),
+  ];
+}
+
+/** `escrow.claim_stalled_dispute(escrow_id: u64)` */
+export function buildClaimStalledDisputeArgs(escrowId: number | bigint): xdr.ScVal[] {
+  return [scU64(escrowId)];
+}
+
+/** `escrow.init(admin: Address, dispute_contract: Address)` */
+export function buildEscrowInitArgs(admin: string, disputeContract: string): xdr.ScVal[] {
+  return [scAddress(admin), scAddress(disputeContract)];
+}
+
+/** `escrow.set_dispute_timeout(timeout_seconds: u64)` */
+export function buildSetDisputeTimeoutArgs(timeoutSeconds: number | bigint): xdr.ScVal[] {
+  return [scU64(timeoutSeconds)];
+}
+
+/** `escrow.set_dispute_bond(bond_amount: i128)` */
+export function buildSetDisputeBondArgs(
+  bondAmount: bigint | string,
+  decimals = 7,
+): xdr.ScVal[] {
+  return [scI128(toBaseUnits(bondAmount, decimals))];
+}
+
+/** `escrow.set_max_active_disputes(limit: u32)` */
+export function buildSetMaxActiveDisputesArgs(limit: number): xdr.ScVal[] {
+  return [scU32(limit)];
+}
+
+/** `escrow.forfeit_dispute_bond(escrow_id: u64, recipient: Address)` */
+export function buildForfeitDisputeBondArgs(
+  escrowId: number | bigint,
+  recipient: string,
+): xdr.ScVal[] {
+  return [scU64(escrowId), scAddress(recipient)];
+}
+
+/** `escrow.set_dispute_contract(dispute_contract: Address)` */
+export function buildSetDisputeContractArgs(disputeContract: string): xdr.ScVal[] {
+  return [scAddress(disputeContract)];
+}
+
+/** `*.set_code(new_wasm_hash: BytesN<32>)` */
+export function buildSetCodeArgs(newWasmHash: string | Uint8Array): xdr.ScVal[] {
+  return [scBytesN32(newWasmHash)];
+}
+
+/** `escrow.get(escrow_id: u64)` / `escrow.dispute_deadline(escrow_id: u64)` / `escrow.get_dispute_bond(escrow_id: u64)` */
+export function buildEscrowIdArg(escrowId: number | bigint): xdr.ScVal[] {
+  return [scU64(escrowId)];
+}
+
+/** `escrow.active_dispute_count(address: Address)` */
+export function buildActiveDisputeCountArgs(address: string): xdr.ScVal[] {
+  return [scAddress(address)];
+}
+
+/** `escrow.validate_resolution_split(remaining: i128, client_share: i128, freelancer_share: i128)` */
+export function buildValidateResolutionSplitArgs(
+  remaining: bigint | string,
+  clientShare: bigint | string,
+  freelancerShare: bigint | string,
+  decimals = 7,
+): xdr.ScVal[] {
+  return [
+    scI128(toBaseUnits(remaining, decimals)),
+    scI128(toBaseUnits(clientShare, decimals)),
+    scI128(toBaseUnits(freelancerShare, decimals)),
+  ];
+}
+
+/** `dispute.init(admin: Address, arbitrators: Vec<Address>, threshold: u32)` */
+export function buildDisputeInitArgs(
+  admin: string,
+  arbitrators: readonly string[],
+  threshold: number,
+): xdr.ScVal[] {
+  return [scAddress(admin), scAddressVec(arbitrators), scU32(threshold)];
+}
+
+/** `dispute.set_panel(arbitrators: Vec<Address>, threshold: u32)` */
+export function buildSetPanelArgs(
+  arbitrators: readonly string[],
+  threshold: number,
+): xdr.ScVal[] {
+  return [scAddressVec(arbitrators), scU32(threshold)];
+}
+
+/** `dispute.add_arbitrator(arbitrator: Address)` / `dispute.remove_arbitrator(arbitrator: Address)` */
+export function buildArbitratorArg(arbitrator: string): xdr.ScVal[] {
+  return [scAddress(arbitrator)];
+}
+
+/** `dispute.set_threshold(threshold: u32)` */
+export function buildSetThresholdArgs(threshold: number): xdr.ScVal[] {
+  return [scU32(threshold)];
+}
+
+/** `dispute.get(dispute_id: u64)` */
+export function buildDisputeIdArg(disputeId: number | bigint): xdr.ScVal[] {
+  return [scU64(disputeId)];
+}
+
+/** `dispute.dispute_for(escrow_contract: Address, escrow_id: u64)` */
+export function buildDisputeForArgs(
+  escrowContract: string,
+  escrowId: number | bigint,
+): xdr.ScVal[] {
+  return [scAddress(escrowContract), scU64(escrowId)];
+}
+
+/** `reputation.init(admin: Address, escrow_contract: Address)` */
+export function buildReputationInitArgs(admin: string, escrowContract: string): xdr.ScVal[] {
+  return [scAddress(admin), scAddress(escrowContract)];
+}
+
+/** `reputation.set_escrow_contract(escrow_contract: Address)` */
+export function buildSetEscrowContractArgs(escrowContract: string): xdr.ScVal[] {
+  return [scAddress(escrowContract)];
+}
+
+/** `reputation.get_aggregate(address: Address)` */
+export function buildGetAggregateArgs(address: string): xdr.ScVal[] {
+  return [scAddress(address)];
+}
+
+/** `reputation.get_rating(rater: Address, escrow_id: u64)` */
+export function buildGetRatingArgs(rater: string, escrowId: number | bigint): xdr.ScVal[] {
+  return [scAddress(rater), scU64(escrowId)];
 }

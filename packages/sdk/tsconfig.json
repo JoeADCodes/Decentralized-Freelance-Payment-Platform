@@ -13,7 +13,10 @@
     "resolveJsonModule": true,
     "baseUrl": ".",
     "paths": {
-      "@stellar/stellar-sdk": ["../../backend/node_modules/@stellar/stellar-sdk"]
+      "@stellar/stellar-sdk": [
+        "./node_modules/@stellar/stellar-sdk",
+        "../../backend/node_modules/@stellar/stellar-sdk"
+      ]
     }
   },
   "include": ["src"],

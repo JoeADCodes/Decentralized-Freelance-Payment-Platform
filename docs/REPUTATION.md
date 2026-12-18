@@ -55,8 +55,11 @@ Details:
 - the same whole amount weighs the same in any token, and a `u64` weight holds
   up to ~1.8 × 10^12 whole tokens per escrow;
 - for tokens with more than 7 decimals, amounts below 10^-7 of a token truncate;
-  a job that truncates to zero weight is stored but not counted, like a
-  zero-amount escrow;
+  a job that truncates to zero weight (like a zero-amount escrow) is rejected
+  with `ZeroWeight` (#15) before anything is stored, so no rating is ever
+  stored without counting;
+- aggregate updates use checked arithmetic: an overflow fails the call with
+  `Overflow` and leaves the rating and aggregate storage unchanged;
 - a token that does not answer `decimals()` makes `submit` fail with
   `TokenDecimalsUnavailable` rather than guess a scale;
 - weights are *not* converted to a common currency: 10 of a token and 10 of a
@@ -74,7 +77,7 @@ review):
   the `RatingCounted(ratee, rater, escrow_id)` marker;
 - each counted row is weighted by `Job.totalAmount` scaled to 7 decimals
   (`WEIGHT_DECIMALS`), the same normalized weight the contract computes;
-- a zero-weight row (a zero or sub-10^-7 amount) is not counted, matching the contract's `if weight > 0` guard.
+- a zero-weight row (a zero or sub-10^-7 amount) is not counted; the contract now rejects such ratings (`ZeroWeight`), so only rows from before that rule can be zero-weight.
 
 The response extends the previous shape without breaking it:
 

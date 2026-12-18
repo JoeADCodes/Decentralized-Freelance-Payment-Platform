@@ -411,3 +411,20 @@ export const createDeliverableSchema = deliverableUploadSchema.transform((value,
   });
   return z.NEVER;
 });
+
+export const replaceDeliverableSchema = deliverableUploadSchema
+  .extend({
+    expectedVersion: z.number().int().positive().optional(),
+  })
+  .transform((value, ctx) => {
+    const attachment = sanitizeDeliverable(value);
+    if (attachment) {
+      return { ...attachment, expectedVersion: value.expectedVersion };
+    }
+    ctx.addIssue({
+      code: "custom",
+      path: ["fileUrl"],
+      message: "Attach a valid PDF, PNG, JPEG or ZIP file with matching metadata",
+    });
+    return z.NEVER;
+  });

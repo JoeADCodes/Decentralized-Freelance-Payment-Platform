@@ -27,6 +27,7 @@ import AddressField from "../components/AddressField";
 import InviteLink from "../components/InviteLink";
 import StatusBadge from "../components/StatusBadge";
 import { useEscrow, type ReputationView } from "../hooks/useEscrow";
+import { formatReputationAverage } from "../lib/reputation";
 import { useWallet } from "../hooks/wallet-context";
 import {
   asReadError,
@@ -198,14 +199,9 @@ export default function Profile() {
   }
 
   // Weighted average = total_score / weight; fall back to the raw count for
-  // aggregates written before weighting existed.
-  const average = !reputation
-    ? null
-    : reputation.weight > 0n
-      ? Number(reputation.total_score) / Number(reputation.weight)
-      : reputation.count > 0n
-        ? Number(reputation.total_score) / Number(reputation.count)
-        : null;
+  // aggregates written before weighting existed. Uses pure bigint arithmetic
+  // so large u64/i128 totals never lose precision via Number() (#526).
+  const average = formatReputationAverage(reputation, 2);
 
   return (
     <Layout>
@@ -240,7 +236,7 @@ export default function Profile() {
             <>No ratings yet.</>
           ) : (
             <>
-              Rating: <strong>{average.toFixed(2)} / 5</strong> from{" "}
+              Rating: <strong>{average} / 5</strong> from{" "}
               {reputation.count.toString()} review(s)
             </>
           )}

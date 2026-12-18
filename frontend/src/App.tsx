@@ -35,6 +35,7 @@ const JobDetail = lazy(() => import("./pages/JobDetail"));
 const Receipt = lazy(() => import("./pages/Receipt"));
 const Profile = lazy(() => import("./pages/Profile"));
 const FreelancerDirectory = lazy(() => import("./pages/FreelancerDirectory"));
+const ArbitratorQueue = lazy(() => import("./pages/ArbitratorQueue"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 
 export function Nav() {
@@ -47,6 +48,7 @@ export function Nav() {
       <NavLink to="/" end>My Jobs</NavLink>
       <NavLink to="/activity">Activity</NavLink>
       <NavLink to="/freelancers">Freelancers</NavLink>
+      <NavLink to="/arbitrator">Arbitrator Queue</NavLink>
       <NavLink to="/post">Post a Job</NavLink>
       <span className="nav-spacer" style={{ display: "inline-flex", alignItems: "center" }}>
         {publicKey ? (
@@ -108,6 +110,7 @@ export default function App() {
               <Route path="/freelancers" element={<FreelancerDirectory />} />
               <Route path="/post" element={<PostJob />} />
               <Route path="/activity" element={<Activity />} />
+              <Route path="/arbitrator" element={<ArbitratorQueue />} />
               <Route path="/jobs/:id" element={<JobDetail />} />
               <Route path="/jobs/:id/receipt" element={<Receipt />} />
               <Route path="/profile/:address" element={<Profile />} />

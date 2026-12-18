@@ -9,7 +9,10 @@ interface FakeUser {
   displayName: string | null;
   bio: string | null;
   createdAt: Date;
-  ratingsReceived: { score: number }[];
+  ratingsReceived: {
+    score: number;
+    job?: { totalAmount: string; status: string; escrowId: bigint | null };
+  }[];
   jobsAsFreelancer: { id: string; status: string }[];
 }
 
@@ -141,6 +144,26 @@ describe("GET /api/users/freelancers (#68)", () => {
         );
       }
 
+      const weightedStats = (user: FakeUser) => {
+        let totalScore = 0n;
+        let totalWeight = 0n;
+        let count = 0;
+        for (const rating of user.ratingsReceived) {
+          const job = rating.job ?? { totalAmount: "100", status: "COMPLETED", escrowId: 1n };
+          if (job.status !== "COMPLETED" || job.escrowId === null) continue;
+          const amount = Number(job.totalAmount);
+          const weight = BigInt(Math.trunc(amount * 10_000_000));
+          if (weight <= 0n) continue;
+          totalScore += BigInt(rating.score) * weight;
+          totalWeight += weight;
+          count += 1;
+        }
+        return {
+          averageScore: totalWeight > 0n ? Number(totalScore) / Number(totalWeight) : 0,
+          totalRatings: count,
+        };
+      };
+
       const direction = query.sql.match(/"(?:completedJobsCount|createdAt|averageScore)" (ASC|DESC)/i)?.[1].toLowerCase() === "asc" ? 1 : -1;
       if (query.sql.includes('"completedJobsCount"')) {
         users.sort((a, b) => direction * (
@@ -150,29 +173,21 @@ describe("GET /api/users/freelancers (#68)", () => {
       } else if (query.sql.includes('"createdAt" ASC')) {
         users.sort((a, b) => direction * (a.createdAt.getTime() - b.createdAt.getTime()));
       } else {
-        users.sort((a, b) => {
-          const aRatings = a.ratingsReceived;
-          const bRatings = b.ratingsReceived;
-          const aAverage = aRatings.length ? aRatings.reduce((sum, rating) => sum + rating.score, 0) / aRatings.length : 0;
-          const bAverage = bRatings.length ? bRatings.reduce((sum, rating) => sum + rating.score, 0) / bRatings.length : 0;
-          return direction * (aAverage - bAverage);
-        });
+        users.sort((a, b) => direction * (weightedStats(a).averageScore - weightedStats(b).averageScore));
       }
 
       const limit = Number(query.values.at(-2));
       const offset = Number(query.values.at(-1));
       return users.slice(offset, offset + limit).map((user) => {
-        const totalRatings = user.ratingsReceived.length;
+        const stats = weightedStats(user);
         return {
           id: user.id,
           stellarAddress: user.stellarAddress,
           displayName: user.displayName,
           bio: user.bio,
           createdAt: user.createdAt,
-          averageScore: totalRatings
-            ? user.ratingsReceived.reduce((sum, rating) => sum + rating.score, 0) / totalRatings
-            : 0,
-          totalRatings,
+          averageScore: stats.averageScore,
+          totalRatings: stats.totalRatings,
           completedJobsCount: user.jobsAsFreelancer.filter((job) => job.status === "COMPLETED").length,
           totalJobsCount: user.jobsAsFreelancer.length,
         };
@@ -320,5 +335,52 @@ interface FreelancerDirectoryResponse {
     const res = await fetch(`${baseUrl}/api/users/freelancers`);
     expect(res.headers.get("x-cache")).toBe("MISS");
     expect(h.queryRaw.mock.calls.length).toBeGreaterThan(queryCalls);
+  });
+
+  it("uses weighted confirmed scores matching computeWeightedAggregate and excludes unconfirmed/pending jobs (#525)", async () => {
+    const { computeWeightedAggregate } = await import("../lib/reputation");
+
+    fakeUsers = [
+      {
+        id: "user-weighted",
+        stellarAddress: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+        displayName: "Weighted Pro",
+        bio: "Soroban specialist",
+        createdAt: new Date("2026-01-01T00:00:00Z"),
+        ratingsReceived: [
+          { score: 5, job: { totalAmount: "100", status: "COMPLETED", escrowId: 1n } },
+          { score: 1, job: { totalAmount: "900", status: "COMPLETED", escrowId: 2n } },
+          // Pending/unconfirmed job ratings must not affect directory score:
+          { score: 5, job: { totalAmount: "5000", status: "ACTIVE", escrowId: null } },
+          // Zero-weight rating must not affect directory score:
+          { score: 5, job: { totalAmount: "0", status: "COMPLETED", escrowId: 3n } },
+        ],
+        jobsAsFreelancer: [{ id: "job-1", status: "COMPLETED" }],
+      },
+    ];
+
+    const confirmedOnly = fakeUsers[0].ratingsReceived.filter(
+      (r) => r.job?.status === "COMPLETED" && r.job.escrowId !== null,
+    ) as Array<{ score: number; job: { totalAmount: string } }>;
+    const aggregate = computeWeightedAggregate(confirmedOnly);
+    const expectedReputationAverage =
+      aggregate.weight > 0n
+        ? Number((Number(aggregate.totalScore) / Number(aggregate.weight)).toFixed(2))
+        : 0;
+
+    const res = await fetch(`${baseUrl}/api/users/freelancers`);
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as FreelancerDirectoryResponse;
+
+    expect(data.freelancers[0].averageScore).toBe(1.4);
+    expect(data.freelancers[0].averageScore).toBe(expectedReputationAverage);
+    expect(data.freelancers[0].totalRatings).toBe(2);
+
+    // Verify the SQL query itself joins Job, filters COMPLETED + escrowId IS NOT NULL, and weights by TRUNC(totalAmount * 10^7).
+    const sqlCall = h.queryRaw.mock.calls[0][0] as { sql: string };
+    expect(sqlCall.sql).toContain('INNER JOIN "Job" j ON j."id" = r."jobId"');
+    expect(sqlCall.sql).toContain("j.\"status\"::text = 'COMPLETED'");
+    expect(sqlCall.sql).toContain('j."escrowId" IS NOT NULL');
+    expect(sqlCall.sql).toContain('TRUNC(j."totalAmount" * 10000000)');
   });
 });

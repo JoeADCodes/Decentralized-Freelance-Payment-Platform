@@ -8,13 +8,21 @@ import {
   compareContractConfigurationSync,
   describeFreshness,
   describeContractDrift,
+  evaluateContractFreshness,
   expectedContractSettingsFromConfig,
   loadDeploymentRecord,
+  resetContractFreshnessCache,
   resolveDeploymentsFile,
   verifyContractConfigurationSync,
   type ConfiguredContractIds,
   type DeploymentRecord,
 } from "../lib/contractFreshness";
+import {
+  checkContractFreshnessAlert,
+  resetContractFreshnessAlertState,
+} from "../lib/alerts";
+import { contractFreshnessStatus, contractConfigMismatchCount } from "../lib/metrics";
+import type { SorobanRpc } from "@stellar/stellar-sdk";
 
 /**
  * Synthetic ids — never a real deployment. Each is 56 chars starting with `C`
@@ -478,5 +486,146 @@ describe("asset metadata drift", () => {
         { field: "asset_USDC_decimals", expected: "7", actual: "6" },
       ],
     });
+  });
+});
+
+describe("contract freshness RPC timeouts, uninitialized/unreachable, metrics & alerts (#541)", () => {
+  it("enforces bounded RPC timeout on simulateTransaction", async () => {
+    process.env.SOROBAN_RPC_URL = "http://localhost:8000/soroban/rpc";
+    const hangingServer = {
+      simulateTransaction: vi.fn(() => new Promise(() => {})),
+    } as unknown as SorobanRpc.Server;
+    const log = vi.fn();
+
+    const result = await verifyContractConfigurationSync({
+      escrowContractId: "CALNRFGMUI7MLNLWO445U2BSDENF6DENURHXXFFRT6PV5GSOQX7GZGP7",
+      disputeContractId: "CB24TF5GPP7EA6VWK4KZWBHHSY6FWNV3DKOGSZSDK347EODGGNPN7IMF",
+      sorobanServer: hangingServer,
+      rpcTimeoutMs: 25,
+      log,
+    });
+
+    expect(result.status).toBe("unverifiable");
+    if (result.status !== "unverifiable") throw new Error("expected unverifiable");
+    expect(result.cause).toBe("unreachable");
+    expect(result.reason).toContain("timed out");
+  });
+
+  it("classifies uninitialized contract errors separately from unreachable RPC", async () => {
+    const log = vi.fn();
+    const result = await verifyContractConfigurationSync({
+      escrowContractId: ESCROW_NEW,
+      disputeContractId: DISPUTE,
+      readView: vi.fn().mockRejectedValue(new Error("HostError: Error(Storage, MissingValue)")),
+      log,
+    });
+
+    expect(result.status).toBe("unverifiable");
+    if (result.status !== "unverifiable") throw new Error("expected unverifiable");
+    expect(result.cause).toBe("uninitialized");
+  });
+
+  it("evaluateContractFreshness reports healthy/drifted/unreachable and updates Prometheus metrics", async () => {
+    resetContractFreshnessCache();
+    const dir = mkdtempSync(path.join(tmpdir(), "freshness-eval-"));
+    const file = path.join(dir, "testnet.json");
+    writeFileSync(file, JSON.stringify(DEPLOYED));
+
+    const matchingReport = await evaluateContractFreshness(
+      {
+        ESCROW_CONTRACT_ID: ESCROW_NEW,
+        DISPUTE_CONTRACT_ID: DISPUTE,
+        REPUTATION_CONTRACT_ID: REPUTATION,
+        USDC_CONTRACT_ID: "",
+        XLM_CONTRACT_ID: "",
+        ARBITRATOR_ADDRESSES: "GADMIN",
+      },
+      {
+        force: true,
+        env: { DEPLOYMENTS_FILE: file },
+        cwd: dir,
+        readView: async (_id, method) => {
+          if (method === "dispute_contract") return DISPUTE;
+          if (method === "arbitrators") return ["GADMIN"];
+          if (method === "escrow_contract") return ESCROW_NEW;
+          return undefined;
+        },
+      },
+    );
+    expect(matchingReport.healthy).toBe(true);
+    expect(matchingReport.idFreshness.status).toBe("fresh");
+    expect(matchingReport.configSync.status).toBe("synced");
+    expect((await contractFreshnessStatus.get()).values[0].value).toBe(1);
+    expect((await contractConfigMismatchCount.get()).values[0].value).toBe(0);
+
+    const driftedReport = await evaluateContractFreshness(
+      {
+        ESCROW_CONTRACT_ID: ESCROW_OLD,
+        DISPUTE_CONTRACT_ID: DISPUTE,
+        REPUTATION_CONTRACT_ID: REPUTATION,
+        USDC_CONTRACT_ID: "",
+        XLM_CONTRACT_ID: "",
+        ARBITRATOR_ADDRESSES: "GADMIN",
+      },
+      {
+        force: true,
+        env: { DEPLOYMENTS_FILE: file },
+        cwd: dir,
+        readView: async (_id, method) => {
+          if (method === "dispute_contract") return "COTHER";
+          if (method === "arbitrators") return ["GADMIN"];
+          return undefined;
+        },
+      },
+    );
+    expect(driftedReport.healthy).toBe(false);
+    expect(driftedReport.idFreshness.status).toBe("stale");
+    expect(driftedReport.configSync.status).toBe("drifted");
+    expect((await contractFreshnessStatus.get()).values[0].value).toBe(0);
+    expect((await contractConfigMismatchCount.get()).values[0].value).toBeGreaterThanOrEqual(2);
+  });
+
+  it("checkContractFreshnessAlert triggers on drift, deduplicates in cooldown, and resolves on recovery", async () => {
+    resetContractFreshnessAlertState();
+    const payloads: unknown[] = [];
+    const mockFetch = vi.fn(async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      payloads.push(JSON.parse(String(init?.body)));
+      return new Response("ok", { status: 200 });
+    });
+    const t0 = 1_700_000_000_000;
+
+    const first = await checkContractFreshnessAlert(
+      {
+        configured: true,
+        healthy: false,
+        idFreshness: { status: "stale", mismatches: [{ name: "escrow" }], missing: [] },
+        configSync: { status: "synced" },
+      },
+      { webhookUrl: "https://alerts.example.com", cooldownMs: 60_000, now: t0, fetchFn: mockFetch },
+    );
+    expect(first).toEqual({ alerted: true, suppressed: false, resolved: false });
+
+    const second = await checkContractFreshnessAlert(
+      {
+        configured: true,
+        healthy: false,
+        idFreshness: { status: "stale", mismatches: [{ name: "escrow" }], missing: [] },
+        configSync: { status: "synced" },
+      },
+      { webhookUrl: "https://alerts.example.com", cooldownMs: 60_000, now: t0 + 5_000, fetchFn: mockFetch },
+    );
+    expect(second).toEqual({ alerted: false, suppressed: true, resolved: false });
+
+    const recovered = await checkContractFreshnessAlert(
+      {
+        configured: true,
+        healthy: true,
+        idFreshness: { status: "fresh" },
+        configSync: { status: "synced" },
+      },
+      { webhookUrl: "https://alerts.example.com", cooldownMs: 60_000, now: t0 + 10_000, fetchFn: mockFetch },
+    );
+    expect(recovered).toEqual({ alerted: false, suppressed: false, resolved: true });
+    expect(payloads).toHaveLength(2);
   });
 });

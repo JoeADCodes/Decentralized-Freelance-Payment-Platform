@@ -27,7 +27,9 @@ const h = vi.hoisted(() => ({
   },
   deliverable: {
     create: vi.fn(),
+    findFirst: vi.fn(),
     findMany: vi.fn(),
+    updateMany: vi.fn(),
   },
 }));
 
@@ -37,6 +39,7 @@ vi.mock("../db", () => ({
     job: h.job,
     user: h.user,
     deliverable: h.deliverable,
+    $transaction: async <T>(fn: (tx: typeof h) => Promise<T>) => fn(h),
   },
 }));
 
@@ -78,7 +81,11 @@ beforeEach(() => {
   h.user.findUnique.mockReset();
   h.user.upsert.mockReset();
   h.deliverable.create.mockReset();
+  h.deliverable.findFirst.mockReset();
   h.deliverable.findMany.mockReset();
+  h.deliverable.updateMany.mockReset();
+  h.deliverable.findFirst.mockResolvedValue(null);
+  h.deliverable.updateMany.mockResolvedValue({ count: 1 });
   // `requireAuth` loads the caller's current session before the handler runs.
   h.user.findUnique.mockImplementation(({ where }: { where: { stellarAddress: string } }) =>
     Promise.resolve({
@@ -122,7 +129,8 @@ describe("Milestone Deliverables API (Issue #65)", () => {
         status: "PENDING",
         job: {
           id: "job_1",
-          freelancer: { stellarAddress: FREELANCER },
+          status: "ACTIVE",
+          freelancer: { id: "user_freelancer_id", stellarAddress: FREELANCER },
           client: { stellarAddress: CLIENT },
         },
       });
@@ -147,6 +155,7 @@ describe("Milestone Deliverables API (Issue #65)", () => {
         status: "RELEASED",
         job: {
           id: "job_1",
+          status: "ACTIVE",
           freelancer: { stellarAddress: FREELANCER },
           client: { stellarAddress: CLIENT },
         },
@@ -172,7 +181,8 @@ describe("Milestone Deliverables API (Issue #65)", () => {
         status: "PENDING",
         job: {
           id: "job_1",
-          freelancer: { stellarAddress: FREELANCER },
+          status: "ACTIVE",
+          freelancer: { id: "user_freelancer_id", stellarAddress: FREELANCER },
           client: { stellarAddress: CLIENT },
         },
       });
@@ -275,7 +285,8 @@ describe("Milestone Deliverables API (Issue #65)", () => {
       const token = await tokenFor(FREELANCER);
       h.job.findUnique.mockResolvedValue({
         id: "job_1",
-        freelancer: { stellarAddress: FREELANCER },
+        status: "ACTIVE",
+        freelancer: { id: "user_freelancer_id", stellarAddress: FREELANCER },
       });
       h.milestone.findFirst.mockResolvedValue({
         id: "m_index_0",
@@ -396,6 +407,260 @@ describe("Milestone Deliverables API (Issue #65)", () => {
         where: { jobId_index: { jobId: "job_1", index: 0 } },
       });
       expect(result).toEqual({ id: "m_index_0", jobId: "job_1", index: 0 });
+    });
+  });
+
+  describe("Deliverable state, deadline & parity enforcement (#521, #522)", () => {
+    const validPayload = {
+      fileName: "work.zip",
+      fileUrl: "data:application/zip;base64,UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==",
+    };
+
+    it.each(["CREATED", "DISPUTED", "COMPLETED", "REFUNDED", "CANCELLED"] as const)(
+      "rejects deliverable upload on both routes when job status is %s",
+      async (status) => {
+        const token = await tokenFor(FREELANCER);
+        const job = {
+          id: "job_1",
+          status,
+          freelancer: { id: "user_fl", stellarAddress: FREELANCER },
+          client: { id: "user_cl", stellarAddress: CLIENT },
+        };
+        h.milestone.findUnique.mockResolvedValue({
+          id: "m_1",
+          jobId: "job_1",
+          index: 0,
+          status: "PENDING",
+          job,
+        });
+        h.job.findUnique.mockResolvedValue(job);
+        h.milestone.findFirst.mockResolvedValue({
+          id: "m_1",
+          jobId: "job_1",
+          index: 0,
+          status: "PENDING",
+        });
+
+        const byMilestone = await fetch(`${baseUrl}/api/milestones/m_1/deliverables`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify(validPayload),
+        });
+        const byJob = await fetch(`${baseUrl}/api/jobs/job_1/milestones/0/deliverables`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify(validPayload),
+        });
+
+        expect(byMilestone.status).toBe(400);
+        expect(byJob.status).toBe(400);
+        expect(h.deliverable.create).not.toHaveBeenCalled();
+        expect(h.user.upsert).not.toHaveBeenCalled();
+      },
+    );
+
+    it("rejects deliverable upload on both routes when milestone is REFUNDED", async () => {
+      const token = await tokenFor(FREELANCER);
+      const job = {
+        id: "job_1",
+        status: "ACTIVE",
+        freelancer: { id: "user_fl", stellarAddress: FREELANCER },
+      };
+      h.milestone.findUnique.mockResolvedValue({
+        id: "m_1",
+        jobId: "job_1",
+        index: 0,
+        status: "REFUNDED",
+        job,
+      });
+      h.job.findUnique.mockResolvedValue(job);
+      h.milestone.findFirst.mockResolvedValue({
+        id: "m_1",
+        jobId: "job_1",
+        index: 0,
+        status: "REFUNDED",
+      });
+
+      const byMilestone = await fetch(`${baseUrl}/api/milestones/m_1/deliverables`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify(validPayload),
+      });
+      const byJob = await fetch(`${baseUrl}/api/jobs/job_1/milestones/0/deliverables`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify(validPayload),
+      });
+
+      expect(byMilestone.status).toBe(400);
+      expect(byJob.status).toBe(400);
+      expect(h.deliverable.create).not.toHaveBeenCalled();
+    });
+
+    it("rejects deliverable upload when milestone deadline or job expiresAt has passed", async () => {
+      const token = await tokenFor(FREELANCER);
+      const past = new Date(Date.now() - 60_000);
+
+      h.milestone.findUnique.mockResolvedValue({
+        id: "m_1",
+        jobId: "job_1",
+        index: 0,
+        status: "PENDING",
+        deadline: past,
+        job: {
+          id: "job_1",
+          status: "ACTIVE",
+          freelancer: { id: "user_fl", stellarAddress: FREELANCER },
+        },
+      });
+      const expiredMilestoneRes = await fetch(`${baseUrl}/api/milestones/m_1/deliverables`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify(validPayload),
+      });
+      expect(expiredMilestoneRes.status).toBe(400);
+
+      h.job.findUnique.mockResolvedValue({
+        id: "job_1",
+        status: "FUNDED",
+        expiresAt: past,
+        freelancer: { id: "user_fl", stellarAddress: FREELANCER },
+      });
+      h.milestone.findFirst.mockResolvedValue({
+        id: "m_1",
+        jobId: "job_1",
+        index: 0,
+        status: "PENDING",
+      });
+      const expiredJobRes = await fetch(`${baseUrl}/api/jobs/job_1/milestones/0/deliverables`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify(validPayload),
+      });
+      expect(expiredJobRes.status).toBe(400);
+      expect(h.deliverable.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("Deliverable replacement and versioning (#523)", () => {
+    const validPayload = {
+      fileName: "v2.zip",
+      fileUrl: "data:application/zip;base64,UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==",
+      description: "Fixed typo in spec",
+      expectedVersion: 1,
+    };
+
+    it("creates a new version, marks the prior deliverable SUPERSEDED, and returns 201", async () => {
+      const token = await tokenFor(FREELANCER);
+      const job = {
+        id: "job_1",
+        status: "ACTIVE",
+        freelancer: { id: "user_fl", stellarAddress: FREELANCER },
+      };
+      h.milestone.findUnique.mockResolvedValue({
+        id: "m_1",
+        jobId: "job_1",
+        index: 0,
+        status: "PENDING",
+        job,
+      });
+      h.deliverable.findFirst
+        .mockResolvedValueOnce({
+          id: "deliv_1",
+          milestoneId: "m_1",
+          version: 1,
+          status: "CURRENT",
+        })
+        .mockResolvedValueOnce({ version: 1 });
+      h.deliverable.updateMany.mockResolvedValue({ count: 1 });
+      h.deliverable.create.mockResolvedValue({
+        id: "deliv_2",
+        milestoneId: "m_1",
+        version: 2,
+        status: "CURRENT",
+        replacesId: "deliv_1",
+        fileName: "v2.zip",
+      });
+
+      const res = await fetch(
+        `${baseUrl}/api/milestones/m_1/deliverables/deliv_1/replace`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify(validPayload),
+        },
+      );
+
+      expect(res.status).toBe(201);
+      const json = (await res.json()) as { id: string; version: number; replacesId: string };
+      expect(json.id).toBe("deliv_2");
+      expect(json.version).toBe(2);
+      expect(json.replacesId).toBe("deliv_1");
+      expect(h.deliverable.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: "deliv_1", status: "CURRENT" },
+          data: expect.objectContaining({ status: "SUPERSEDED" }),
+        }),
+      );
+    });
+
+    it("rejects replacing an already superseded deliverable or mismatched expectedVersion with 409", async () => {
+      const token = await tokenFor(FREELANCER);
+      h.job.findUnique.mockResolvedValue({
+        id: "job_1",
+        status: "ACTIVE",
+        freelancer: { id: "user_fl", stellarAddress: FREELANCER },
+      });
+      h.milestone.findFirst.mockResolvedValue({
+        id: "m_1",
+        jobId: "job_1",
+        index: 0,
+        status: "PENDING",
+      });
+      h.deliverable.findFirst.mockResolvedValueOnce({
+        id: "deliv_1",
+        milestoneId: "m_1",
+        version: 1,
+        status: "SUPERSEDED",
+      });
+
+      const res = await fetch(
+        `${baseUrl}/api/jobs/job_1/milestones/0/deliverables/deliv_1/replace`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify(validPayload),
+        },
+      );
+
+      expect(res.status).toBe(409);
+      expect(h.deliverable.create).not.toHaveBeenCalled();
+    });
+
+    it("rejects replacement from a non-freelancer with 403", async () => {
+      const token = await tokenFor(CLIENT);
+      h.milestone.findUnique.mockResolvedValue({
+        id: "m_1",
+        jobId: "job_1",
+        index: 0,
+        status: "PENDING",
+        job: {
+          id: "job_1",
+          status: "ACTIVE",
+          freelancer: { id: "user_fl", stellarAddress: FREELANCER },
+        },
+      });
+
+      const res = await fetch(
+        `${baseUrl}/api/milestones/m_1/deliverables/deliv_1/replace`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify(validPayload),
+        },
+      );
+
+      expect(res.status).toBe(403);
     });
   });
 });

@@ -62,6 +62,10 @@ export interface ContractEventLike {
   ledger: number;
   topic: xdr.ScVal[];
   value: xdr.ScVal;
+  /** Contract address (or Contract instance from Soroban RPC) that emitted the event. */
+  contractId?: string | { contractId(): string };
+  /** Zero-based event index within the transaction/ledger, when available. */
+  eventIndex?: number;
   /**
    * Hash of the transaction that emitted the event, as RPC reports it. Present
    * on live events and used for the explorer link in a history view (issue #72);

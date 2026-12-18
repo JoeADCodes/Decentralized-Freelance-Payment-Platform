@@ -293,3 +293,82 @@ describe("GET /health with a read replica", () => {
     }
   });
 });
+
+describe("GET /health and /ready contract freshness semantics (issue #541)", () => {
+  async function mockHealthyInfra() {
+    const { prisma } = await import("../db");
+    const soroban = await import("../lib/soroban");
+    const db = await import("../db");
+    vi.spyOn(soroban, "checkSorobanRpcHealth").mockResolvedValue(true);
+    vi.spyOn(prisma, "$queryRaw").mockResolvedValue([{ "?column?": 1 }]);
+    vi.spyOn(prisma.indexerCursor, "findUnique").mockResolvedValue({
+      id: "main",
+      lastLedger: 100,
+      updatedAt: new Date(),
+    } as unknown as Awaited<ReturnType<typeof prisma.indexerCursor.findUnique>>);
+    vi.spyOn(db, "checkReplicationHealth").mockResolvedValue({
+      configured: false,
+      connected: true,
+      inRecovery: null,
+      lagMs: null,
+      lagSeconds: null,
+      thresholdMs: 30_000,
+      thresholdSeconds: 30,
+      degraded: false,
+    });
+  }
+
+  it("fails /ready with 503 in production when contracts drift unless ALLOW_STALE_CONTRACTS is true", async () => {
+    await mockHealthyInfra();
+    const freshness = await import("../lib/contractFreshness");
+    const cfg = await import("../config");
+    const origNodeEnv = cfg.config.NODE_ENV;
+    const origOverride = cfg.config.ALLOW_STALE_CONTRACTS;
+
+    vi.spyOn(freshness, "evaluateContractFreshness").mockResolvedValue({
+      configured: true,
+      healthy: false,
+      idFreshness: {
+        status: "stale",
+        mismatches: [{ name: "escrow", configured: "COLD", deployed: "CNEW" }],
+        missing: [],
+      },
+      configSync: { status: "synced" },
+      checkedAt: new Date().toISOString(),
+    });
+
+    (cfg.config as { NODE_ENV: string }).NODE_ENV = "production";
+    (cfg.config as { ALLOW_STALE_CONTRACTS: boolean }).ALLOW_STALE_CONTRACTS = false;
+
+    const { baseUrl, close } = await startApp();
+    try {
+      const readyRes = await fetch(`${baseUrl}/ready`);
+      expect(readyRes.status).toBe(503);
+      const readyBody = (await readyRes.json()) as {
+        status: string;
+        contracts: { healthy: boolean; idStatus: string; overrideActive: boolean };
+      };
+      expect(readyBody.status).toBe("degraded");
+      expect(readyBody.contracts.healthy).toBe(false);
+      expect(readyBody.contracts.idStatus).toBe("stale");
+      expect(readyBody.contracts.overrideActive).toBe(false);
+
+      // /health stays 200 degraded for liveness diagnostics
+      const healthRes = await fetch(`${baseUrl}/health`);
+      expect(healthRes.status).toBe(200);
+
+      // Temporary override lets /ready pass with 200 degraded
+      (cfg.config as { ALLOW_STALE_CONTRACTS: boolean }).ALLOW_STALE_CONTRACTS = true;
+      const overrideRes = await fetch(`${baseUrl}/ready`);
+      expect(overrideRes.status).toBe(200);
+      const overrideBody = (await overrideRes.json()) as {
+        contracts: { overrideActive: boolean };
+      };
+      expect(overrideBody.contracts.overrideActive).toBe(true);
+    } finally {
+      (cfg.config as { NODE_ENV: string }).NODE_ENV = origNodeEnv;
+      (cfg.config as { ALLOW_STALE_CONTRACTS: boolean }).ALLOW_STALE_CONTRACTS = origOverride;
+      await close();
+    }
+  });
+});

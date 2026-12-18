@@ -57,6 +57,38 @@ export const scSymbol = (name: string): xdr.ScVal =>
 export const scBool = (val: boolean): xdr.ScVal =>
   nativeToScVal(val, { type: "bool" });
 
+/** Encode an array of Stellar addresses as `Vec<Address>`. */
+export const scAddressVec = (addresses: readonly string[]): xdr.ScVal =>
+  xdr.ScVal.scvVec(addresses.map(scAddress));
+
+/**
+ * Encode a 32-byte WASM hash (`BytesN<32>`) from a 64-char hex string
+ * (optionally `0x`-prefixed) or a 32-byte `Uint8Array`.
+ */
+export function scBytesN32(hash: string | Uint8Array): xdr.ScVal {
+  let bytes: Uint8Array;
+  if (typeof hash === "string") {
+    const hex = hash.startsWith("0x") || hash.startsWith("0X") ? hash.slice(2) : hash;
+    if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
+      throw new RangeError(
+        `Invalid BytesN<32> hex string: expected 64 hex characters, got length ${hex.length}`,
+      );
+    }
+    bytes = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+  } else if (hash instanceof Uint8Array) {
+    if (hash.length !== 32) {
+      throw new RangeError(`Invalid BytesN<32> length: expected 32 bytes, got ${hash.length}`);
+    }
+    bytes = hash;
+  } else {
+    throw new TypeError("scBytesN32 requires a 64-char hex string or 32-byte Uint8Array");
+  }
+  return xdr.ScVal.scvBytes(bytes as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0]);
+}
+
 /**
  * Encode one milestone as the contract's `Milestone` struct.
  *

@@ -54,7 +54,7 @@
  *   Re-run the affected event by hand once the bug is fixed, then delete the row.
  */
 
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
 import { SorobanRpc, xdr } from "@stellar/stellar-sdk";
 import type { DisputeStatus, JobStatus, MilestoneStatus, NotificationType } from "@prisma/client";
 import { config } from "./config";
@@ -86,6 +86,7 @@ import {
   buildApprovalProgress,
   mapChainDisputeStatus,
 } from "./lib/disputeStatus";
+import { fetchOnChainDispute } from "./lib/disputeVerification";
 import { getSloSample } from "./lib/slo";
 
 /** Re-exported for callers (and tests) that work with raw contract events. */
@@ -942,6 +943,10 @@ export async function dispatchEvent(
         store as unknown as DisputeLifecycleStores,
         data,
         event.txHash ?? null,
+        async (disputeId) => {
+          const onChain = await fetchOnChainDispute(disputeId);
+          return typeof onChain?.reason === "string" ? onChain.reason : null;
+        },
       );
       break;
     case "approved":
@@ -963,7 +968,7 @@ export async function dispatchEvent(
       await handleContractConfigEvent(name, data, store, event);
       break;
     case "rated":
-      await handleRated(escrowId, data, store);
+      await handleRated(escrowId, data, store, event);
       break;
     default:
       break;
@@ -1039,13 +1044,59 @@ const EVENT_AMOUNT_FIELDS: Record<string, string[]> = {
 /** A new `ChainEvent` row: how an indexed event is stored for a history view. */
 export interface ChainEventRow {
   id: string;
-  escrowId: bigint;
+  escrowId: bigint | null;
+  disputeId: bigint | null;
+  contractId: string | null;
+  eventIndex: number | null;
   action: string;
   /** In the asset's integer base units, or `null` when the event moves nothing. */
   amount: string | null;
+  payload?: Prisma.InputJsonValue;
   txHash: string | null;
   ledger: number;
   createdAt: Date;
+}
+
+/**
+ * Governance, configuration, and upgrade events that have no `escrow_id` or
+ * `dispute_id` but must be persisted in `ChainEvent` for audit reconstruction (#530).
+ */
+export const CONFIG_AUDIT_EVENTS = new Set([
+  "threshold_updated",
+  "arbitrator_added",
+  "arbitrator_removed",
+  "code_updated",
+  "dispute_contract_updated",
+  "dispute_contract_proposed",
+  "dispute_contract_cancelled",
+  "dispute_bond_updated",
+  "dispute_limit_updated",
+  "dispute_timeout_updated",
+  "escrow_contract_proposed",
+  "escrow_contract_updated",
+  "escrow_contract_cancelled",
+  "paused",
+  "unpaused",
+]);
+
+function toJsonSafe(value: unknown): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (value instanceof Uint8Array) return Buffer.from(value).toString("hex");
+  if (Array.isArray(value)) return value.map((item) => toJsonSafe(item));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = toJsonSafe(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function serializeEventPayload(data: Record<string, unknown>): Prisma.InputJsonValue | undefined {
+  const keys = Object.keys(data);
+  if (keys.length === 0) return undefined;
+  return toJsonSafe(data) as Prisma.InputJsonValue;
 }
 
 /** The value an event moved, in base units, or `null` if it moved none. */
@@ -1060,12 +1111,12 @@ function eventAmount(name: string, data: Record<string, unknown>): string | null
 }
 
 /**
- * Turn an event into the row a history view reads, or `null` when it cannot be
- * one: an event is only history if it belongs to an escrow and has a value we
- * would store.
+ * Turn an event into the row a history/audit view reads, or `null` when it
+ * lacks any recognised scope (`escrow_id`, `dispute_id`, or governance/config
+ * audit action) (#530).
  *
- * Pure, so the amount extraction and the fallbacks are unit-testable without a
- * database (see `__tests__/indexer.test.ts`).
+ * Pure, so the amount extraction, scoping, and fallbacks are unit-testable
+ * without a database (see `__tests__/indexer.test.ts`).
  */
 export function buildChainEvent(
   event: ContractEventLike,
@@ -1073,11 +1124,33 @@ export function buildChainEvent(
   data: Record<string, unknown>,
 ): ChainEventRow | null {
   const escrowId = asBigInt(data.escrow_id);
-  if (escrowId === null) return null;
+  const disputeId = asBigInt(data.dispute_id);
+  const isConfigEvent = CONFIG_AUDIT_EVENTS.has(name);
+
+  if (escrowId === null && disputeId === null && !isConfigEvent) return null;
+
+  const contractId =
+    typeof event.contractId === "string" && event.contractId.length > 0
+      ? event.contractId
+      : event.contractId &&
+          typeof event.contractId === "object" &&
+          typeof event.contractId.contractId === "function"
+        ? event.contractId.contractId()
+        : null;
+  const eventIndex =
+    typeof event.eventIndex === "number" && Number.isInteger(event.eventIndex)
+      ? event.eventIndex
+      : null;
 
   // RPC ids are stable, so a replayed event upserts the same row; the composed
   // key is only for fixtures that carry no id.
-  const id = event.id ?? `${event.ledger}-${name}-${escrowId}`;
+  const scopeKey =
+    escrowId !== null
+      ? String(escrowId)
+      : disputeId !== null
+        ? `dispute-${disputeId}`
+        : String(data.admin ?? contractId ?? "global");
+  const id = event.id ?? `${event.ledger}-${name}-${scopeKey}`;
 
   const closedAt = event.ledgerClosedAt ? new Date(event.ledgerClosedAt) : null;
   const createdAt =
@@ -1086,8 +1159,12 @@ export function buildChainEvent(
   return {
     id,
     escrowId,
+    disputeId,
+    contractId,
+    eventIndex,
     action: name,
     amount: eventAmount(name, data),
+    payload: serializeEventPayload(data),
     txHash: event.txHash ?? null,
     ledger: event.ledger,
     createdAt,
@@ -1875,6 +1952,7 @@ export async function handleRaised(
   db: DisputeLifecycleStores,
   data: Record<string, unknown>,
   txHash: string | null = null,
+  fetchReason?: (disputeId: bigint) => Promise<string | null>,
 ): Promise<void> {
   const escrowId = asBigInt(data.escrow_id);
   const disputeId = asBigInt(data.dispute_id);
@@ -1883,13 +1961,37 @@ export async function handleRaised(
   const job = await db.job.findUnique({ where: { escrowId } });
   if (!job) return;
 
+  const disputeStore = db.dispute as unknown as {
+    findUnique?: (args: {
+      where: { jobId: string };
+      select?: { reason?: boolean };
+    }) => Promise<{ reason?: string | null } | null>;
+  };
+  const existing =
+    typeof disputeStore.findUnique === "function"
+      ? await disputeStore.findUnique({
+          where: { jobId: job.id },
+          select: { reason: true },
+        })
+      : null;
+  const existingReason = typeof existing?.reason === "string" ? existing.reason.trim() : "";
+
+  let resolvedReason = typeof data.reason === "string" ? data.reason.trim() : "";
+  if (!resolvedReason && !existingReason && fetchReason) {
+    try {
+      resolvedReason = (await fetchReason(disputeId))?.trim() ?? "";
+    } catch {
+      resolvedReason = "";
+    }
+  }
+
   await db.dispute.upsert({
     where: { jobId: job.id },
     create: {
       onChainId: disputeId,
       jobId: job.id,
       raisedByAddress: String(data.raised_by ?? ""),
-      reason: "",
+      reason: resolvedReason,
       // `raised` is the confirmation; a row created here is real, not PENDING.
       status: "RAISED",
       ...(txHash ? { raiseTxHash: txHash } : {}),
@@ -1898,6 +2000,8 @@ export async function handleRaised(
       onChainId: disputeId,
       raisedByAddress: String(data.raised_by ?? ""),
       status: "RAISED",
+      // Preserve an authoritative off-chain reason, but backfill blank rows (#529).
+      ...(!existingReason && resolvedReason ? { reason: resolvedReason } : {}),
       ...(txHash ? { raiseTxHash: txHash } : {}),
     },
   });
@@ -2342,6 +2446,7 @@ export async function applyRatedEvent(
   db: RatedStores,
   escrowId: bigint,
   data: Record<string, unknown>,
+  eventMeta?: { id?: string; ledger?: number; txHash?: string },
 ): Promise<RatedOutcome> {
   const event = parseRatedEvent(escrowId, data);
   if (!event) return { status: "skipped", reason: "malformed" };
@@ -2364,6 +2469,15 @@ export async function applyRatedEvent(
     }),
   ]);
 
+  const confirmationFields = {
+    status: "CONFIRMED" as const,
+    ...(eventMeta?.txHash ? { txHash: eventMeta.txHash } : {}),
+    ...(typeof eventMeta?.ledger === "number" ? { confirmedLedger: eventMeta.ledger } : {}),
+    ...(eventMeta?.id ? { confirmedEventId: eventMeta.id } : {}),
+    confirmedAt: new Date(),
+    failureReason: null,
+  };
+
   await db.rating.upsert({
     where: { raterId_jobId: { raterId: rater.id, jobId: job.id } },
     create: {
@@ -2371,9 +2485,14 @@ export async function applyRatedEvent(
       raterId: rater.id,
       rateeId: ratee.id,
       score: event.score,
+      ...confirmationFields,
     },
-    // On-chain score wins; keep any comment the API stored.
-    update: { rateeId: ratee.id, score: event.score },
+    // On-chain score wins; keep any comment the API stored and mark CONFIRMED (#524).
+    update: {
+      rateeId: ratee.id,
+      score: event.score,
+      ...confirmationFields,
+    },
   });
 
   // The public directory aggregates these rows, so cached pages would keep the
@@ -2387,12 +2506,17 @@ async function handleRated(
   escrowId: bigint | null,
   data: Record<string, unknown>,
   store: IndexerStore,
+  event?: ContractEventLike,
 ): Promise<void> {
   // `escrow_id` is the event's #[topic] field, so it is not in the data map;
   // without it the rating cannot be matched to a job.
   if (escrowId === null) return;
 
-  const outcome = await applyRatedEvent(store as unknown as RatedStores, escrowId, data);
+  const outcome = await applyRatedEvent(store as unknown as RatedStores, escrowId, data, {
+    id: event?.id,
+    ledger: event?.ledger,
+    txHash: event?.txHash,
+  });
 
   if (outcome.status === "applied") {
     console.log("[indexer] rated job", outcome.jobId, "score", outcome.score);

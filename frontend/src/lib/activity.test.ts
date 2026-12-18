@@ -8,7 +8,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { mergeJobs, summarizeActivity } from "./activity";
+import { actionLabel, mergeJobs, summarizeActivity } from "./activity";
 import type { JobApi } from "./api";
 
 const CLIENT = "GCLIENT00000000000000000000000000000000000000000000000000";
@@ -217,5 +217,105 @@ describe("summarizeActivity", () => {
     expect(asClient).toHaveLength(1);
     expect(asFreelancer).toHaveLength(1);
     expect(asFreelancer[0].client?.stellarAddress).toBe(CLIENT);
+  });
+});
+
+describe("summarizeActivity reclaim and dispute accounting (#527)", () => {
+  it("excludes reclaimed milestones after partial release from freelancer earnings", () => {
+    const summary = summarizeActivity({
+      asFreelancer: [
+        job({
+          status: "ACTIVE",
+          asset: "USDC",
+          milestones: [
+            {
+              amount: "100",
+              status: "RELEASED",
+              releasedAmount: "100",
+              preResolutionReleasedAmount: "25",
+              milestoneReleases: [
+                { action: "milestone_released", amountBaseUnits: "250000000" },
+                { action: "milestone_reclaimed", amountBaseUnits: "750000000" },
+              ],
+            },
+          ],
+        }),
+      ],
+      asClient: [],
+    });
+
+    expect(summary.released).toEqual([{ symbol: "USDC", amount: "25" }]);
+    expect(summary.locked).toEqual([]);
+  });
+
+  it("excludes expiry-refunded escrows while preserving prior milestone releases", () => {
+    const summary = summarizeActivity({
+      asFreelancer: [
+        job({
+          status: "REFUNDED",
+          asset: "XLM",
+          milestones: [
+            {
+              amount: "50",
+              status: "RELEASED",
+              releasedAmount: "50",
+              milestoneReleases: [
+                { action: "milestone_released", amountBaseUnits: "500000000" },
+              ],
+            },
+            {
+              amount: "50",
+              status: "RELEASED",
+              releasedAmount: "50",
+            },
+          ],
+        }),
+      ],
+      asClient: [],
+    });
+
+    expect(summary.released).toEqual([{ symbol: "XLM", amount: "50" }]);
+    expect(summary.locked).toEqual([]);
+  });
+
+  it("counts only priorReleased + freelancerShare on a resolved dispute split", () => {
+    const summary = summarizeActivity({
+      asFreelancer: [
+        job({
+          status: "COMPLETED",
+          asset: "USDC",
+          milestones: [
+            { amount: "100", status: "RELEASED", releasedAmount: "100" },
+          ],
+          disputes: [
+            {
+              id: "d1",
+              onChainId: 1,
+              reason: "Disputed split",
+              status: "RESOLVED",
+              priorReleasedBaseUnits: "200000000",
+              freelancerShareBaseUnits: "300000000",
+              clientShareBaseUnits: "500000000",
+            },
+          ],
+        }),
+      ],
+      asClient: [],
+    });
+
+    expect(summary.released).toEqual([{ symbol: "USDC", amount: "50" }]);
+    expect(summary.locked).toEqual([]);
+  });
+});
+
+describe("actionLabel (#527)", () => {
+  it("provides human-readable labels for reclaim, cancel, and config events", () => {
+    expect(actionLabel("milestone_reclaimed")).toBe("Milestone reclaimed");
+    expect(actionLabel("milestone_refunded")).toBe("Milestone refunded");
+    expect(actionLabel("cancelled")).toBe("Escrow cancelled");
+    expect(actionLabel("code_updated")).toBe("Contract code updated");
+    expect(actionLabel("threshold_updated")).toBe("Approval threshold updated");
+    expect(actionLabel("arbitrator_added")).toBe("Arbitrator added");
+    expect(actionLabel("dispute_contract_proposed")).toBe("Dispute contract proposed");
   });
 });

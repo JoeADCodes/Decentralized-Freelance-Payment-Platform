@@ -31,7 +31,9 @@ import { friendlyContractError } from "./contractErrors";
 import { AppError } from "../middleware/errorHandler";
 
 /** The single RPC client for the configured Soroban network. */
-export const sorobanServer = new SorobanRpc.Server(config.SOROBAN_RPC_URL);
+export const sorobanServer = new SorobanRpc.Server(config.SOROBAN_RPC_URL, {
+  allowHttp: config.SOROBAN_RPC_URL.startsWith("http://"),
+});
 /** Alias kept for callers that expect the RPC client as `server`. */
 export const server = sorobanServer;
 
@@ -51,9 +53,15 @@ export async function checkSorobanRpcHealth(server: SorobanRpc.Server = sorobanS
   }
 }
 
+/** Resolve Stellar network passphrase from STELLAR_NETWORK setting. */
+export function getNetworkPassphrase(network: string): string {
+  if (network === "mainnet") return Networks.PUBLIC;
+  if (network === "standalone") return Networks.STANDALONE;
+  return Networks.TESTNET;
+}
+
 /** The passphrase the transaction must be signed against. */
-export const networkPassphrase =
-  config.STELLAR_NETWORK === "mainnet" ? Networks.PUBLIC : Networks.TESTNET;
+export const networkPassphrase = getNetworkPassphrase(config.STELLAR_NETWORK);
 
 export interface BuildTxOptions {
   /**

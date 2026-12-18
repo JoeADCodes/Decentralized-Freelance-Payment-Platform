@@ -239,7 +239,11 @@ export class SorobanOnChainStateReader implements OnChainStateReader {
     if (this.readViewFn) return this.readViewFn(contractId, method, args);
     if (!contractId) throw new Error(`${method}: contract id is not configured`);
     const network =
-      config.STELLAR_NETWORK === "mainnet" ? Networks.PUBLIC : Networks.TESTNET;
+      config.STELLAR_NETWORK === "mainnet"
+        ? Networks.PUBLIC
+        : config.STELLAR_NETWORK === "standalone"
+          ? Networks.STANDALONE
+          : Networks.TESTNET;
     const server = this.serverOrThrow;
     const account = new Account(SIMULATION_ONLY_SOURCE, "0");
     const contract = new Contract(contractId);

@@ -81,8 +81,14 @@ import { requireAuth } from "../middleware/auth";
 import { idempotency } from "../middleware/idempotency";
 import { validate } from "../middleware/validate";
 import { AppError } from "../middleware/errorHandler";
-import { notifyDisputeOpened } from "../lib/notifications";
+import { notifyArbitratorDisputeAssigned, notifyDisputeOpened } from "../lib/notifications";
 import { buildApprovalProgress } from "../lib/disputeStatus";
+import {
+  buildContentAddressedKey,
+  fromBlobUri,
+  getBlobStorage,
+  toBlobUri,
+} from "../lib/blobStorage";
 
 export const disputesRouter = Router();
 
@@ -263,7 +269,9 @@ function evidenceMetadata(row: {
   createdAt: Date | string;
   author?: { stellarAddress: string; displayName: string | null } | null;
 }) {
-  const inline = typeof row.fileUrl === "string" && row.fileUrl.startsWith("data:");
+  const inline =
+    typeof row.fileUrl === "string" &&
+    (row.fileUrl.startsWith("data:") || row.fileUrl.startsWith("blob:"));
   return {
     id: row.id,
     disputeId: row.disputeId,
@@ -636,6 +644,98 @@ disputesRouter.get("/economics", async (_req, res, next) => {
   }
 });
 
+// GET /api/disputes/queue — authenticated arbitrator work queue (#528).
+//
+// Lists open disputes (`RAISED`, `UNDER_REVIEW`) for active panel members,
+// ordered oldest-first with pagination and approval progress.
+const queueQuerySchema = z.object({
+  status: z.enum(["RAISED", "UNDER_REVIEW"]).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+disputesRouter.get("/queue", requireAuth, async (req, res, next) => {
+  try {
+    const panel = await getArbitratorPanel();
+    const caller = res.locals.stellarAddress;
+    if (!isListed(caller, panel)) {
+      throw new AppError(403, "Only arbitrator panel members can access the arbitrator queue");
+    }
+
+    const parsed = queueQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      throw new AppError(400, "Invalid queue query parameters");
+    }
+    const { status, page, limit } = parsed.data;
+    const where = {
+      onChainId: { not: null },
+      status: status ?? { in: ["RAISED" as const, "UNDER_REVIEW" as const] },
+    };
+
+    const [disputes, total, consensus] = await Promise.all([
+      prisma.dispute.findMany({
+        where,
+        include: {
+          job: {
+            select: {
+              id: true,
+              title: true,
+              escrowId: true,
+              asset: true,
+              totalAmount: true,
+              status: true,
+              client: { select: { stellarAddress: true, displayName: true } },
+              freelancer: { select: { stellarAddress: true, displayName: true } },
+            },
+          },
+          approvals: {
+            orderBy: { createdAt: "asc" },
+          },
+        },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      prisma.dispute.count({ where }),
+      fetchDisputeConsensusConfig().catch(() => null),
+    ]);
+
+    const activeVersion = consensus?.panelVersion ?? null;
+    const threshold = consensus?.threshold ?? null;
+    const data = disputes.map((d) => {
+      const approvals = Array.isArray(d.approvals) ? d.approvals : [];
+      const activeApprovals =
+        activeVersion !== null
+          ? approvals.filter((a) => a.panelVersion === activeVersion)
+          : approvals;
+      const callerHasApproved = activeApprovals.some(
+        (a) => normalizeAddress(a.arbitrator) === normalizeAddress(caller),
+      );
+      return {
+        ...d,
+        approvalProgress: buildApprovalProgress(d as any),
+        activeApprovalCount: activeApprovals.length,
+        callerHasApproved,
+      };
+    });
+
+    res.json({
+      data,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+        hasMore: page * limit < total,
+      },
+      panelVersion: activeVersion,
+      threshold,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /api/disputes/:id
 //
 // A PENDING row is not a dispute yet — it is an intent whose transaction was
@@ -714,6 +814,79 @@ disputesRouter.get("/:id/approvals", async (req, res, next) => {
   }
 });
 
+// GET /api/disputes/:id/events — authorized dispute & governance audit feed (#530).
+//
+// Exposes dispute-scoped ChainEvents (e.g. `approved`, `raised`,
+// `dispute_resolved`), escrow-scoped events for the underlying job, and relevant
+// governance/configuration events (`threshold_updated`, `arbitrator_added`,
+// `arbitrator_removed`, `dispute_contract_updated`, `code_updated`, etc.) to
+// the job's client, freelancer, or a configured arbitrator.
+disputesRouter.get("/:id/events", requireAuth, async (req, res, next) => {
+  try {
+    const dispute = await prisma.dispute.findFirst({
+      where: { id: req.params.id, onChainId: { not: null } },
+      include: {
+        job: {
+          include: {
+            client: { select: { stellarAddress: true } },
+            freelancer: { select: { stellarAddress: true } },
+          },
+        },
+      },
+    });
+    if (!dispute || dispute.onChainId === null) {
+      throw new AppError(404, "Dispute not found");
+    }
+
+    const caller = res.locals.stellarAddress;
+    const isParticipant =
+      caller === dispute.job.client.stellarAddress ||
+      (dispute.job.freelancer?.stellarAddress != null &&
+        caller === dispute.job.freelancer.stellarAddress);
+    const arbitrators = await getArbitratorPanel();
+    const isArbitrator = isListed(caller, arbitrators);
+    if (!isParticipant && !isArbitrator) {
+      throw new AppError(403, "Not authorized to view audit events for this dispute");
+    }
+
+    const scopeFilters: Array<Record<string, unknown>> = [
+      { disputeId: dispute.onChainId },
+      {
+        action: {
+          in: [
+            "threshold_updated",
+            "arbitrator_added",
+            "arbitrator_removed",
+            "dispute_contract_updated",
+            "dispute_contract_proposed",
+            "dispute_contract_cancelled",
+            "code_updated",
+            "paused",
+            "unpaused",
+          ],
+        },
+      },
+    ];
+    if (dispute.job.escrowId !== null) {
+      scopeFilters.push({ escrowId: dispute.job.escrowId });
+    }
+
+    const events = await prisma.chainEvent.findMany({
+      where: { OR: scopeFilters },
+      orderBy: [{ ledger: "asc" }, { id: "asc" }],
+    });
+
+    res.json({
+      disputeId: dispute.id,
+      onChainId: dispute.onChainId.toString(),
+      escrowId: dispute.job.escrowId?.toString() ?? null,
+      events,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // POST /api/disputes/:id/evidence — a party adds a note and/or attachment (#78).
 //
 // Only while the dispute is RAISED: PENDING is not a dispute yet, and once the
@@ -763,68 +936,78 @@ disputesRouter.post(
 
       const file = describeFile(fileUrl, fileSize);
       const attachmentBytes = file.bytes;
-      const normalizedFileType = attachment?.ok ? attachment.normalizedFileType : null;
-      const digest = computeEvidenceContentDigest({
-        note,
-        fileName,
-        fileUrl,
-        fileType: normalizedFileType,
-        inlineBuffer: inline?.buffer ?? null,
-        inlineChecksum: file.checksum,
-      });
+      const contentType =
+        attachment?.ok && attachment.normalizedFileType
+          ? attachment.normalizedFileType
+          : inline?.contentType ?? "application/octet-stream";
 
-      const created = await prisma.$transaction(async (tx) => {
-        // Serialize quota checks per dispute so concurrent uploads cannot both
-        // pass the count/byte checks and overshoot the limits.
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`dispute-evidence:${dispute.id}`}))`;
+      let storedBlobKey: string | null = null;
+      let persistedFileUrl: string | null = fileUrl ?? null;
+      if (inline) {
+        const { key } = buildContentAddressedKey(`evidence/${dispute.id}`, inline.buffer);
+        const stored = await getBlobStorage().put(key, inline.buffer, contentType);
+        storedBlobKey = stored.key;
+        persistedFileUrl = toBlobUri(stored.key);
+      }
 
-        const itemCount = await tx.disputeEvidence.count({
-          where: { disputeId: dispute.id },
+      let created;
+      try {
+        created = await prisma.$transaction(async (tx) => {
+          // Serialize quota checks per dispute so concurrent uploads cannot both
+          // pass the count/byte checks and overshoot the limits.
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`dispute-evidence:${dispute.id}`}))`;
+
+          const itemCount = await tx.disputeEvidence.count({
+            where: { disputeId: dispute.id },
+          });
+          if (itemCount >= MAX_EVIDENCE_ITEMS_PER_DISPUTE) {
+            throw new AppError(
+              409,
+              `A dispute can contain at most ${MAX_EVIDENCE_ITEMS_PER_DISPUTE} evidence items`,
+              "EVIDENCE_COUNT_LIMIT",
+              [{ field: "items", issue: "Evidence item quota reached" }],
+            );
+          }
+
+          const aggregate = await tx.disputeEvidence.aggregate({
+            where: { disputeId: dispute.id },
+            _sum: { fileSize: true },
+          });
+          const currentBytes = aggregate._sum?.fileSize ?? 0;
+          if (currentBytes + attachmentBytes > MAX_EVIDENCE_TOTAL_BYTES) {
+            throw new AppError(
+              409,
+              "Dispute evidence exceeds the aggregate attachment size limit",
+              "EVIDENCE_BYTES_LIMIT",
+              [{ field: "totalBytes", issue: "Evidence byte quota exceeded" }],
+            );
+          }
+
+          const evidence = await tx.disputeEvidence.create({
+            data: {
+              disputeId: dispute.id,
+              authorId: author.id,
+              note: note ?? null,
+              fileName: fileName ?? null,
+              fileUrl: persistedFileUrl,
+              fileSize: fileSize ?? (inline ? inline.buffer.length : null),
+              fileType: attachment?.ok ? attachment.normalizedFileType : null,
+              checksum: file.checksum,
+            },
+            include: { author: evidenceAuthor },
+          });
+
+          return {
+            evidence,
+            usage: { items: itemCount + 1, totalBytes: currentBytes + attachmentBytes },
+          };
         });
-        if (itemCount >= MAX_EVIDENCE_ITEMS_PER_DISPUTE) {
-          throw new AppError(
-            409,
-            `A dispute can contain at most ${MAX_EVIDENCE_ITEMS_PER_DISPUTE} evidence items`,
-            "EVIDENCE_COUNT_LIMIT",
-            [{ field: "items", issue: "Evidence item quota reached" }],
-          );
+      } catch (err) {
+        if (storedBlobKey) {
+          await getBlobStorage().delete(storedBlobKey).catch(() => {});
         }
-
-        const aggregate = await tx.disputeEvidence.aggregate({
-          where: { disputeId: dispute.id },
-          _sum: { fileSize: true },
-        });
-        const currentBytes = aggregate._sum?.fileSize ?? 0;
-        if (currentBytes + attachmentBytes > MAX_EVIDENCE_TOTAL_BYTES) {
-          throw new AppError(
-            409,
-            "Dispute evidence exceeds the aggregate attachment size limit",
-            "EVIDENCE_BYTES_LIMIT",
-            [{ field: "totalBytes", issue: "Evidence byte quota exceeded" }],
-          );
-        }
-
-        const evidence = await tx.disputeEvidence.create({
-          data: {
-            disputeId: dispute.id,
-            authorId: author.id,
-            note: note ?? null,
-            fileName: fileName ?? null,
-            fileUrl: fileUrl ?? null,
-            fileSize: fileSize ?? (inline ? inline.buffer.length : null),
-            fileType: normalizedFileType,
-            checksum: file.checksum,
-            contentHash: digest.contentHash,
-            contentBytes: digest.contentBytes,
-          },
-          include: { author: evidenceAuthor },
-        });
-
-        return {
-          evidence,
-          usage: { items: itemCount + 1, totalBytes: currentBytes + attachmentBytes },
-        };
-      });
+        throw err;
+      }
 
       logger.info({
         event: "dispute_evidence_uploaded",
@@ -955,15 +1138,26 @@ disputesRouter.get(
         },
       });
       if (!row) throw new AppError(404, "Evidence not found");
-      if (row.purgedAt) {
-        throw new AppError(
-          410,
-          "Evidence content has been purged per retention policy",
-          "EVIDENCE_PURGED",
+
+      const safeFileName = (row.fileName ?? "evidence").replace(/[^a-zA-Z0-9._-]/g, "_");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Content-Disposition", `attachment; filename="${safeFileName}"`);
+      res.setHeader("Cache-Control", "private, max-age=3600");
+
+      const blobKey = fromBlobUri(row.fileUrl);
+      if (blobKey) {
+        const result = await getBlobStorage().getStream(blobKey);
+        res.setHeader(
+          "Content-Type",
+          row.fileType || result.contentType || "application/octet-stream",
         );
+        if (result.size > 0) res.setHeader("Content-Length", String(result.size));
+        result.stream.pipe(res);
+        return;
       }
+
       const inline = row.fileUrl ? parseInlineDataUrl(row.fileUrl) : null;
-      if (!inline) throw new AppError(404, "Evidence has no inline content");
+      if (!inline) throw new AppError(404, "Evidence has no stored content");
 
       const actualChecksum = createHash("sha256").update(inline.buffer).digest("hex");
       if (row.checksum && !hashesMatch(row.checksum, actualChecksum)) {
@@ -983,8 +1177,6 @@ disputesRouter.get(
 
       res.setHeader("Content-Type", row.fileType || inline.contentType || "application/octet-stream");
       res.setHeader("Content-Length", String(inline.buffer.length));
-      res.setHeader("X-Content-SHA256", actualChecksum);
-      res.setHeader("Cache-Control", "private, max-age=3600");
       res.send(inline.buffer);
     } catch (err) {
       next(err);
@@ -1159,6 +1351,16 @@ disputesRouter.post("/:id/sync", requireAuth, validate(syncSchema), async (req, 
 
     try {
       await notifyDisputeOpened(dispute.job, { reason: dispute.reason });
+      const panel = await getArbitratorPanel();
+      await notifyArbitratorDisputeAssigned({
+        disputeId: updated.id,
+        jobId: dispute.job.id,
+        jobTitle: dispute.job.title,
+        escrowId: dispute.job.escrowId,
+        reason: dispute.reason,
+        panel,
+        db: prisma as any,
+      });
     } catch (notifyErr) {
       console.error("[notifications] Failed to send dispute notification:", notifyErr);
     }

@@ -32,6 +32,8 @@ import {
   TransactionBuilder,
 } from "@stellar/stellar-sdk";
 
+import { setContractFreshnessMetrics } from "./metrics";
+
 /** The three contracts the event indexer follows. */
 export type ContractIdName = "escrow" | "dispute" | "reputation";
 
@@ -389,7 +391,7 @@ export interface ConfigDriftMismatch {
 export type ContractConfigSyncStatus =
   | { status: "synced" }
   | { status: "unconfigured" }
-  | { status: "unverifiable"; reason: string }
+  | { status: "unverifiable"; reason: string; cause?: "unreachable" | "uninitialized" | "error" }
   | { status: "drifted"; mismatches: ConfigDriftMismatch[] };
 
 /**
@@ -587,8 +589,57 @@ export interface VerifyContractSyncOptions {
   disputePanelVersion?: number;
   assets?: ExpectedAssetMetadata[];
   sorobanServer?: SorobanRpc.Server;
+  rpcTimeoutMs?: number;
   log?: (message: string) => void;
   readView?: (contractId: string, method: string) => Promise<unknown>;
+}
+
+const DEFAULT_CONTRACT_RPC_TIMEOUT_MS = 5_000;
+
+function classifyUnverifiableCause(reason: string): "unreachable" | "uninitialized" | "error" {
+  const lower = reason.toLowerCase();
+  if (
+    lower.includes("missingvalue") ||
+    lower.includes("not initialized") ||
+    lower.includes("uninitialized") ||
+    lower.includes("unreachablecodereached") ||
+    lower.includes("contract not found") ||
+    lower.includes("no such contract")
+  ) {
+    return "uninitialized";
+  }
+  if (
+    lower.includes("timed out") ||
+    lower.includes("timeout") ||
+    lower.includes("econnrefused") ||
+    lower.includes("enotfound") ||
+    lower.includes("fetch failed") ||
+    lower.includes("network") ||
+    lower.includes("503") ||
+    lower.includes("502") ||
+    lower.includes("504")
+  ) {
+    return "unreachable";
+  }
+  return "error";
+}
+
+async function withRpcTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
+          timeoutMs,
+        );
+        if (typeof timer.unref === "function") timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /**
@@ -621,14 +672,21 @@ export async function verifyContractConfigurationSync(
     return { status: "unconfigured" };
   }
 
+  const rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_CONTRACT_RPC_TIMEOUT_MS;
   const reader =
     options.readView ??
     (async (contractId: string, method: string): Promise<unknown> => {
       const rpcUrl = process.env.SOROBAN_RPC_URL;
       if (!rpcUrl) throw new Error("SOROBAN_RPC_URL is not configured");
-      const server = options.sorobanServer ?? new SorobanRpc.Server(rpcUrl);
+      const server =
+        options.sorobanServer ??
+        new SorobanRpc.Server(rpcUrl, { allowHttp: rpcUrl.startsWith("http://") });
       const network =
-        process.env.STELLAR_NETWORK === "mainnet" ? Networks.PUBLIC : Networks.TESTNET;
+        process.env.STELLAR_NETWORK === "mainnet"
+          ? Networks.PUBLIC
+          : process.env.STELLAR_NETWORK === "standalone"
+            ? Networks.STANDALONE
+            : Networks.TESTNET;
       const account = new Account(SIMULATION_ONLY_SOURCE, "0");
       const contract = new Contract(contractId);
       const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: network })
@@ -636,7 +694,11 @@ export async function verifyContractConfigurationSync(
         .setTimeout(30)
         .build();
 
-      const sim = await server.simulateTransaction(tx);
+      const sim = await withRpcTimeout(
+        server.simulateTransaction(tx),
+        rpcTimeoutMs,
+        `Soroban RPC simulateTransaction(${method})`,
+      );
       if (SorobanRpc.Api.isSimulationSuccess(sim) && sim.result) {
         return scValToNative(sim.result.retval);
       }
@@ -713,8 +775,9 @@ export async function verifyContractConfigurationSync(
     }
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
-    log(`[config] Could not verify on-chain contract sync: ${reason}`);
-    return { status: "unverifiable", reason };
+    const cause = classifyUnverifiableCause(reason);
+    log(`[config] Could not verify on-chain contract sync (${cause}): ${reason}`);
+    return { status: "unverifiable", reason, cause };
   }
 
   const syncResult = compareContractConfigurationSync(
@@ -745,5 +808,104 @@ export async function verifyContractConfigurationSync(
   }
 
   return syncResult;
+}
+
+export interface ContractFreshnessReport {
+  configured: boolean;
+  healthy: boolean;
+  idFreshness: ContractIdFreshness;
+  configSync: ContractConfigSyncStatus;
+  checkedAt: string;
+}
+
+const DEFAULT_FRESHNESS_CACHE_TTL_MS = 30_000;
+let cachedFreshness: { report: ContractFreshnessReport; expiresAt: number } | null = null;
+
+/** Reset cached contract freshness report; intended for tests. */
+export function resetContractFreshnessCache(): void {
+  cachedFreshness = null;
+}
+
+/**
+ * Evaluate both deployment-manifest contract ID freshness and on-chain
+ * contract configuration sync with a short TTL cache so `/health` and `/ready`
+ * stay responsive while exposing live drift/unreachability in metrics & probes.
+ */
+export async function evaluateContractFreshness(
+  settingsConfig: ExpectedSettingsConfig,
+  options: {
+    force?: boolean;
+    cacheTtlMs?: number;
+    rpcTimeoutMs?: number;
+    sorobanServer?: SorobanRpc.Server;
+    readView?: (contractId: string, method: string) => Promise<unknown>;
+    env?: NodeJS.ProcessEnv;
+    cwd?: string;
+    now?: number;
+  } = {},
+): Promise<ContractFreshnessReport> {
+  const now = options.now ?? Date.now();
+  const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_FRESHNESS_CACHE_TTL_MS;
+  if (!options.force && cachedFreshness && now < cachedFreshness.expiresAt) {
+    return cachedFreshness.report;
+  }
+
+  const configuredIds: ConfiguredContractIds = {
+    escrow: settingsConfig.ESCROW_CONTRACT_ID,
+    dispute: settingsConfig.DISPUTE_CONTRACT_ID,
+    reputation: settingsConfig.REPUTATION_CONTRACT_ID,
+  };
+  const configured =
+    Boolean(configuredIds.escrow) ||
+    Boolean(configuredIds.dispute) ||
+    Boolean(configuredIds.reputation) ||
+    Boolean(settingsConfig.USDC_CONTRACT_ID) ||
+    Boolean(settingsConfig.XLM_CONTRACT_ID);
+
+  if (!configured) {
+    const report: ContractFreshnessReport = {
+      configured: false,
+      healthy: true,
+      idFreshness: { status: "unconfigured" },
+      configSync: { status: "unconfigured" },
+      checkedAt: new Date(now).toISOString(),
+    };
+    setContractFreshnessMetrics({ healthy: true, mismatchCount: 0 });
+    cachedFreshness = { report, expiresAt: now + cacheTtlMs };
+    return report;
+  }
+
+  const file = resolveDeploymentsFile(options.env, options.cwd);
+  const record = file ? loadDeploymentRecord(file) : null;
+  const idFreshness = compareContractIds(configuredIds, record);
+
+  const expected = expectedContractSettingsFromConfig(settingsConfig, record);
+  const configSync = await verifyContractConfigurationSync({
+    ...expected,
+    sorobanServer: options.sorobanServer,
+    rpcTimeoutMs: options.rpcTimeoutMs,
+    readView: options.readView,
+  });
+
+  const idHealthy = idFreshness.status !== "stale";
+  const syncHealthy = configSync.status === "synced" || configSync.status === "unconfigured";
+  const healthy = idHealthy && syncHealthy;
+
+  const mismatchCount =
+    (idFreshness.status === "stale"
+      ? idFreshness.mismatches.length + idFreshness.missing.length
+      : 0) + (configSync.status === "drifted" ? configSync.mismatches.length : 0);
+
+  setContractFreshnessMetrics({ healthy, mismatchCount });
+
+  const report: ContractFreshnessReport = {
+    configured: true,
+    healthy,
+    idFreshness,
+    configSync,
+    checkedAt: new Date(now).toISOString(),
+  };
+  cachedFreshness = { report, expiresAt: now + cacheTtlMs };
+  return report;
 }
 

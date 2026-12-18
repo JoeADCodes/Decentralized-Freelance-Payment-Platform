@@ -110,6 +110,14 @@ export default function Receipt() {
               <dd>
                 {receipt.totals.released} {receipt.job.asset}
               </dd>
+              {(receipt.totals.refunded || receipt.totals.reclaimed) && (
+                <>
+                  <dt>Refunded / Reclaimed</dt>
+                  <dd>
+                    {receipt.totals.refunded ?? receipt.totals.reclaimed} {receipt.job.asset}
+                  </dd>
+                </>
+              )}
               <dt>Outstanding</dt>
               <dd>
                 {receipt.totals.outstanding} {receipt.job.asset}

@@ -122,6 +122,7 @@ pub struct Raised {
     pub escrow_id: u64,
     pub dispute_id: u64,
     pub raised_by: Address,
+    pub reason: String,
 }
 
 #[contractevent]
@@ -546,6 +547,7 @@ impl DisputeContract {
             escrow_id,
             dispute_id: id,
             raised_by: dispute.raised_by.clone(),
+            reason: dispute.reason.clone(),
         }
         .publish(&env);
         Ok(id)

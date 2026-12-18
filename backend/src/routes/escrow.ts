@@ -613,10 +613,18 @@ escrowRouter.get("/:escrowId/receipt", async (req, res, next) => {
     });
     if (!job) throw new AppError(404, "No job record for that escrow id");
 
-    const events = await prisma.chainEvent.findMany({ where: { escrowId } });
     const disputes = await prisma.dispute.findMany({
       where: { escrowId } as never,
       orderBy: { createdAt: "desc" },
+    });
+    const disputeOnChainIds = disputes
+      .map((d) => d.onChainId)
+      .filter((id): id is bigint => id !== null);
+    const events = await prisma.chainEvent.findMany({
+      where:
+        disputeOnChainIds.length > 0
+          ? { OR: [{ escrowId }, { disputeId: { in: disputeOnChainIds } }] }
+          : { escrowId },
     });
     const latestEvent = events.reduce<(typeof events)[number] | null>(
       (latest, e) => (!latest || e.createdAt > latest.createdAt ? e : latest),

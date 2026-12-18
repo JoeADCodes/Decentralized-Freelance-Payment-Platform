@@ -7,43 +7,45 @@ export const scAddress = (address: string): xdr.ScVal =>
 export const scU32 = (n: number): xdr.ScVal =>
   nativeToScVal(n, { type: "u32" });
 
-const U64_MAX = (1n << 64n) - 1n;
-const I128_MIN = -(1n << 127n);
-const I128_MAX = (1n << 127n) - 1n;
+export const scU64 = (n: number | bigint): xdr.ScVal =>
+  nativeToScVal(n, { type: "u64" });
 
-/** Coerce a non-negative integer input to bigint, rejecting JS Number monetary values. */
-function toUnsignedBigInt(value: number | bigint, label: string): bigint {
-  if (typeof value === "number") {
+/** Inclusive bounds of a signed 128-bit integer. */
+export const I128_MIN = -(2n ** 127n);
+export const I128_MAX = 2n ** 127n - 1n;
+
+/**
+ * Encode a signed 128-bit integer from exact base units.
+ *
+ * Monetary values must be supplied as `bigint` (or a decimal string of base units);
+ * JS `number` inputs are rejected because they cannot represent values above 2^53
+ * or fractional base units without silent precision loss.
+ */
+export const scI128 = (n: bigint | string): xdr.ScVal => {
+  let value: bigint;
+  if (typeof n === "bigint") {
+    value = n;
+  } else if (typeof n === "string") {
+    const trimmed = n.trim();
+    if (!/^[+-]?\d+$/.test(trimmed)) {
+      throw new RangeError(
+        `Invalid i128 base-unit string "${n}": expected an integer without decimals or exponent notation`,
+      );
+    }
+    value = BigInt(trimmed);
+  } else {
     throw new TypeError(
-      `${label} must be provided as a bigint base-unit value, not a JS number`,
+      "scI128 requires a bigint (or integer string) of base units; JS number monetary values are not allowed",
     );
   }
-  if (value < 0n) {
-    throw new RangeError(`${label} must be non-negative`);
-  }
-  return value;
-}
 
-export const scU64 = (n: number | bigint): xdr.ScVal => {
-  const value = toUnsignedBigInt(n, "u64");
-  if (value > U64_MAX) {
-    throw new RangeError(`u64 value ${value.toString()} exceeds maximum ${U64_MAX.toString()}`);
-  }
-  return nativeToScVal(value, { type: "u64" });
-};
-
-export const scI128 = (n: number | bigint): xdr.ScVal => {
-  if (typeof n === "number") {
-    throw new TypeError(
-      "i128 amount must be provided as a bigint base-unit value, not a JS number",
-    );
-  }
-  if (n < I128_MIN || n > I128_MAX) {
+  if (value < I128_MIN || value > I128_MAX) {
     throw new RangeError(
-      `i128 value ${n.toString()} is outside the representable range [${I128_MIN.toString()}, ${I128_MAX.toString()}]`,
+      `i128 value ${value.toString()} is out of bounds [${I128_MIN.toString()}, ${I128_MAX.toString()}]`,
     );
   }
-  return nativeToScVal(n, { type: "i128" });
+
+  return nativeToScVal(value, { type: "i128" });
 };
 
 export const scString = (value: string): xdr.ScVal =>
@@ -54,6 +56,38 @@ export const scSymbol = (name: string): xdr.ScVal =>
 
 export const scBool = (val: boolean): xdr.ScVal =>
   nativeToScVal(val, { type: "bool" });
+
+/** Encode an array of Stellar addresses as `Vec<Address>`. */
+export const scAddressVec = (addresses: readonly string[]): xdr.ScVal =>
+  xdr.ScVal.scvVec(addresses.map(scAddress));
+
+/**
+ * Encode a 32-byte WASM hash (`BytesN<32>`) from a 64-char hex string
+ * (optionally `0x`-prefixed) or a 32-byte `Uint8Array`.
+ */
+export function scBytesN32(hash: string | Uint8Array): xdr.ScVal {
+  let bytes: Uint8Array;
+  if (typeof hash === "string") {
+    const hex = hash.startsWith("0x") || hash.startsWith("0X") ? hash.slice(2) : hash;
+    if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
+      throw new RangeError(
+        `Invalid BytesN<32> hex string: expected 64 hex characters, got length ${hex.length}`,
+      );
+    }
+    bytes = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+  } else if (hash instanceof Uint8Array) {
+    if (hash.length !== 32) {
+      throw new RangeError(`Invalid BytesN<32> length: expected 32 bytes, got ${hash.length}`);
+    }
+    bytes = hash;
+  } else {
+    throw new TypeError("scBytesN32 requires a 64-char hex string or 32-byte Uint8Array");
+  }
+  return xdr.ScVal.scvBytes(bytes as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0]);
+}
 
 /**
  * Encode one milestone as the contract's `Milestone` struct.

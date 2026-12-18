@@ -1,5 +1,14 @@
 import type { xdr } from "@stellar/stellar-sdk";
-import { scAddress, scI128, scString, scU32, scU64, milestonesToScVal } from "./scval";
+import {
+  scAddress,
+  scAddressVec,
+  scBytesN32,
+  scI128,
+  scString,
+  scU32,
+  scU64,
+  milestonesToScVal,
+} from "./scval";
 import type { CreateArgsInput, UpdateMilestonesArgsInput } from "./types";
 
 const I128_MIN = -(1n << 127n);
@@ -205,4 +214,148 @@ export function buildUpdateMilestonesArgs(input: UpdateMilestonesArgsInput): xdr
     scU64(input.escrowId),
     milestonesToScVal(milestones),
   ];
+}
+
+/** `escrow.resolve(escrow_id: u64, client_share: i128, freelancer_share: i128)` */
+export function buildResolveArgs(
+  escrowId: number | bigint,
+  clientShare: bigint | string,
+  freelancerShare: bigint | string,
+  decimals = 7,
+): xdr.ScVal[] {
+  return [
+    scU64(escrowId),
+    scI128(toBaseUnits(clientShare, decimals)),
+    scI128(toBaseUnits(freelancerShare, decimals)),
+  ];
+}
+
+/** `escrow.claim_stalled_dispute(escrow_id: u64)` */
+export function buildClaimStalledDisputeArgs(escrowId: number | bigint): xdr.ScVal[] {
+  return [scU64(escrowId)];
+}
+
+/** `escrow.init(admin: Address, dispute_contract: Address)` */
+export function buildEscrowInitArgs(admin: string, disputeContract: string): xdr.ScVal[] {
+  return [scAddress(admin), scAddress(disputeContract)];
+}
+
+/** `escrow.set_dispute_timeout(timeout_seconds: u64)` */
+export function buildSetDisputeTimeoutArgs(timeoutSeconds: number | bigint): xdr.ScVal[] {
+  return [scU64(timeoutSeconds)];
+}
+
+/** `escrow.set_dispute_bond(bond_amount: i128)` */
+export function buildSetDisputeBondArgs(
+  bondAmount: bigint | string,
+  decimals = 7,
+): xdr.ScVal[] {
+  return [scI128(toBaseUnits(bondAmount, decimals))];
+}
+
+/** `escrow.set_max_active_disputes(limit: u32)` */
+export function buildSetMaxActiveDisputesArgs(limit: number): xdr.ScVal[] {
+  return [scU32(limit)];
+}
+
+/** `escrow.forfeit_dispute_bond(escrow_id: u64, recipient: Address)` */
+export function buildForfeitDisputeBondArgs(
+  escrowId: number | bigint,
+  recipient: string,
+): xdr.ScVal[] {
+  return [scU64(escrowId), scAddress(recipient)];
+}
+
+/** `escrow.set_dispute_contract(dispute_contract: Address)` */
+export function buildSetDisputeContractArgs(disputeContract: string): xdr.ScVal[] {
+  return [scAddress(disputeContract)];
+}
+
+/** `*.set_code(new_wasm_hash: BytesN<32>)` */
+export function buildSetCodeArgs(newWasmHash: string | Uint8Array): xdr.ScVal[] {
+  return [scBytesN32(newWasmHash)];
+}
+
+/** `escrow.get(escrow_id: u64)` / `escrow.dispute_deadline(escrow_id: u64)` / `escrow.get_dispute_bond(escrow_id: u64)` */
+export function buildEscrowIdArg(escrowId: number | bigint): xdr.ScVal[] {
+  return [scU64(escrowId)];
+}
+
+/** `escrow.active_dispute_count(address: Address)` */
+export function buildActiveDisputeCountArgs(address: string): xdr.ScVal[] {
+  return [scAddress(address)];
+}
+
+/** `escrow.validate_resolution_split(remaining: i128, client_share: i128, freelancer_share: i128)` */
+export function buildValidateResolutionSplitArgs(
+  remaining: bigint | string,
+  clientShare: bigint | string,
+  freelancerShare: bigint | string,
+  decimals = 7,
+): xdr.ScVal[] {
+  return [
+    scI128(toBaseUnits(remaining, decimals)),
+    scI128(toBaseUnits(clientShare, decimals)),
+    scI128(toBaseUnits(freelancerShare, decimals)),
+  ];
+}
+
+/** `dispute.init(admin: Address, arbitrators: Vec<Address>, threshold: u32)` */
+export function buildDisputeInitArgs(
+  admin: string,
+  arbitrators: readonly string[],
+  threshold: number,
+): xdr.ScVal[] {
+  return [scAddress(admin), scAddressVec(arbitrators), scU32(threshold)];
+}
+
+/** `dispute.set_panel(arbitrators: Vec<Address>, threshold: u32)` */
+export function buildSetPanelArgs(
+  arbitrators: readonly string[],
+  threshold: number,
+): xdr.ScVal[] {
+  return [scAddressVec(arbitrators), scU32(threshold)];
+}
+
+/** `dispute.add_arbitrator(arbitrator: Address)` / `dispute.remove_arbitrator(arbitrator: Address)` */
+export function buildArbitratorArg(arbitrator: string): xdr.ScVal[] {
+  return [scAddress(arbitrator)];
+}
+
+/** `dispute.set_threshold(threshold: u32)` */
+export function buildSetThresholdArgs(threshold: number): xdr.ScVal[] {
+  return [scU32(threshold)];
+}
+
+/** `dispute.get(dispute_id: u64)` */
+export function buildDisputeIdArg(disputeId: number | bigint): xdr.ScVal[] {
+  return [scU64(disputeId)];
+}
+
+/** `dispute.dispute_for(escrow_contract: Address, escrow_id: u64)` */
+export function buildDisputeForArgs(
+  escrowContract: string,
+  escrowId: number | bigint,
+): xdr.ScVal[] {
+  return [scAddress(escrowContract), scU64(escrowId)];
+}
+
+/** `reputation.init(admin: Address, escrow_contract: Address)` */
+export function buildReputationInitArgs(admin: string, escrowContract: string): xdr.ScVal[] {
+  return [scAddress(admin), scAddress(escrowContract)];
+}
+
+/** `reputation.set_escrow_contract(escrow_contract: Address)` */
+export function buildSetEscrowContractArgs(escrowContract: string): xdr.ScVal[] {
+  return [scAddress(escrowContract)];
+}
+
+/** `reputation.get_aggregate(address: Address)` */
+export function buildGetAggregateArgs(address: string): xdr.ScVal[] {
+  return [scAddress(address)];
+}
+
+/** `reputation.get_rating(rater: Address, escrow_id: u64)` */
+export function buildGetRatingArgs(rater: string, escrowId: number | bigint): xdr.ScVal[] {
+  return [scAddress(rater), scU64(escrowId)];
 }

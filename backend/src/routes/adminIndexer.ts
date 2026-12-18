@@ -347,3 +347,33 @@ adminIndexerRouter.get(
   requireIndexerAdmin,
   reconciliationStatus,
 );
+
+// GET /api/admin/indexer/contract-freshness (issue #541)
+adminIndexerRouter.get(
+  "/contract-freshness",
+  requireAuth,
+  requireIndexerAdmin,
+  async (_req, res, next) => {
+    try {
+      const { evaluateContractFreshness } = await import("../lib/contractFreshness");
+      const report = await evaluateContractFreshness(
+        {
+          ESCROW_CONTRACT_ID: config.ESCROW_CONTRACT_ID,
+          DISPUTE_CONTRACT_ID: config.DISPUTE_CONTRACT_ID,
+          REPUTATION_CONTRACT_ID: config.REPUTATION_CONTRACT_ID,
+          USDC_CONTRACT_ID: config.USDC_CONTRACT_ID,
+          XLM_CONTRACT_ID: config.XLM_CONTRACT_ID,
+          ARBITRATOR_ADDRESSES: config.ARBITRATOR_ADDRESSES,
+          DEFAULT_ASSET: config.DEFAULT_ASSET,
+        },
+        { force: true },
+      );
+      res.json({
+        ...report,
+        overrideActive: config.ALLOW_STALE_CONTRACTS,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+);

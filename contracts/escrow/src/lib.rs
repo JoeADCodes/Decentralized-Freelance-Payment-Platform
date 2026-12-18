@@ -660,7 +660,9 @@ impl EscrowContract {
     /// - `client`     – party funding the job
     /// - `freelancer` – party delivering the work
     /// - `token`      – SAC-compatible token address (e.g. USDC)
-    /// - `milestones` – ordered list of milestones; each amount must be > 0
+    /// - `milestones` – ordered list of milestones; each amount must be > 0 and
+    ///   each deadline either `0` (none) or in `(now, expiry]`, otherwise
+    ///   `InvalidMilestoneDeadline`
     /// - `expiry`     – unix timestamp safety deadline, must be in the future and
     ///   no more than [`MAX_ESCROW_DURATION_SECONDS`] (365 days) ahead. Both
     ///   bounds fail with `InvalidExpiry`.
@@ -704,6 +706,7 @@ impl EscrowContract {
             if m.amount <= 0 {
                 return Err(EscrowError::ZeroAmount);
             }
+            Self::validate_milestone_deadline(now, expiry, m.deadline)?;
             total_amount = total_amount
                 .checked_add(m.amount)
                 .ok_or(EscrowError::Overflow)?;
@@ -735,8 +738,9 @@ impl EscrowContract {
     /// Replace the milestone breakdown while the escrow is still unfunded.
     ///
     /// Only allowed in `Created` state (before any money moves) and only for the
-    /// client. Re-runs the same validation as [`create`] and recomputes the
-    /// stored `total_amount`.
+    /// client. Re-runs the same validation as [`create`] (including milestone
+    /// deadlines against the stored `expiry`) and recomputes the stored
+    /// `total_amount`.
     pub fn update_milestones(
         env: Env,
         escrow_id: u64,
@@ -762,11 +766,13 @@ impl EscrowContract {
             return Err(EscrowError::TooManyMilestones);
         }
 
+        let now = env.ledger().timestamp();
         let mut total_amount: i128 = 0;
         for m in milestones.iter() {
             if m.amount <= 0 {
                 return Err(EscrowError::ZeroAmount);
             }
+            Self::validate_milestone_deadline(now, escrow.expiry, m.deadline)?;
             total_amount = total_amount
                 .checked_add(m.amount)
                 .ok_or(EscrowError::Overflow)?;
@@ -1621,6 +1627,20 @@ impl EscrowContract {
     ///
     /// `extend_ttl` is skipped for missing entries instead of being called
     /// blindly, so callers may read before a dispute is ever opened.
+    /// A milestone deadline is either `0` ("no deadline", refundable through
+    /// `reclaim_expired`) or a time in `(now, expiry]`, so that it can become
+    /// overdue while the escrow is still running (#466).
+    fn validate_milestone_deadline(
+        now: u64,
+        expiry: u64,
+        deadline: u64,
+    ) -> Result<(), EscrowError> {
+        if deadline != 0 && (deadline <= now || deadline > expiry) {
+            return Err(EscrowError::InvalidMilestoneDeadline);
+        }
+        Ok(())
+    }
+
     fn load_dispute_deadline(env: &Env, id: u64) -> Option<u64> {
         let key = DataKey::DisputeDeadline(id);
         let deadline: Option<u64> = env.storage().persistent().get(&key);

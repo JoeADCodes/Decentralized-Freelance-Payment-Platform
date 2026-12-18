@@ -1,0 +1,29 @@
+# Local Soroban sandbox override for docker-compose.yml (issue #544).
+#
+# Usage:
+#   ./scripts/local-bootstrap.sh
+#   # or manually after populating .env.local:
+#   docker compose --env-file .env.local -f docker-compose.yml -f docker-compose.local.yml up --build
+
+services:
+  backend:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migration:
+        condition: service_completed_successfully
+      stellar-standalone:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      STELLAR_NETWORK: ${STELLAR_NETWORK:-standalone}
+      SOROBAN_RPC_URL: ${SOROBAN_RPC_URL:-http://stellar-standalone:8000/soroban/rpc}
+      HORIZON_URL: ${HORIZON_URL:-http://stellar-standalone:8000}
+      ALLOW_UNAUTHENTICATED_METRICS: ${ALLOW_UNAUTHENTICATED_METRICS:-true}
+
+  frontend:
+    build:
+      args:
+        VITE_NETWORK: ${VITE_NETWORK:-standalone}
+        VITE_SOROBAN_RPC_URL: ${VITE_SOROBAN_RPC_URL:-http://localhost:8000/soroban/rpc}
+        VITE_HORIZON_URL: ${VITE_HORIZON_URL:-http://localhost:8000}

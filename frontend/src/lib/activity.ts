@@ -109,20 +109,70 @@ export function summarizeActivity({
     if (isOpen) activeEscrows += 1;
     if (job.status === "COMPLETED") completedJobs += 1;
 
+    const resolvedDispute = (job.disputes ?? []).find(
+      (d) =>
+        d.status === "RESOLVED" &&
+        (d.freelancerShareBaseUnits != null || d.freelancerShare != null),
+    );
+    if (resolvedDispute) {
+      const priorBase =
+        resolvedDispute.priorReleasedBaseUnits != null
+          ? BigInt(resolvedDispute.priorReleasedBaseUnits)
+          : 0n;
+      const freelancerShareBase =
+        resolvedDispute.freelancerShareBaseUnits != null
+          ? BigInt(resolvedDispute.freelancerShareBaseUnits)
+          : resolvedDispute.freelancerShare != null
+            ? toBaseUnits(String(resolvedDispute.freelancerShare), decimals)
+            : 0n;
+      const paidBase = priorBase + freelancerShareBase;
+      if (paidBase > 0n) {
+        addTo(released, symbol, paidBase);
+      }
+      continue;
+    }
+
     for (const milestone of job.milestones ?? []) {
       const base = toBaseUnits(String(milestone.amount), decimals);
-      
-      // Account for partial releases: releasedAmount tracks actual payments
-      const releasedAmountStr = milestone.releasedAmount
-        ? String(milestone.releasedAmount)
-        : milestone.status === MILESTONE_RELEASED
-          ? String(milestone.amount)
-          : "0";
-      const releasedBase = toBaseUnits(releasedAmountStr, decimals);
-      const lockedBase = base > releasedBase ? base - releasedBase : 0n;
+      const releases = milestone.releases ?? milestone.milestoneReleases;
+      let freelancerPaidBase = 0n;
+      let settledBase = 0n;
 
-      if (releasedBase > 0n) {
-        addTo(released, symbol, releasedBase);
+      if (Array.isArray(releases) && releases.length > 0) {
+        for (const entry of releases) {
+          const entryBase = BigInt(entry.amountBaseUnits);
+          settledBase += entryBase;
+          if (entry.action === "milestone_released" || entry.action === "milestone_settled") {
+            freelancerPaidBase += entryBase;
+          }
+        }
+        if (settledBase > base) settledBase = base;
+        if (freelancerPaidBase > base) freelancerPaidBase = base;
+      } else if (
+        milestone.refunded === true ||
+        milestone.reclaimed === true ||
+        job.status === "REFUNDED"
+      ) {
+        // Reclaimed/refunded milestones settle back to the client; only any
+        // prior partial release to the freelancer counts as earned.
+        freelancerPaidBase = milestone.preResolutionReleasedAmount
+          ? toBaseUnits(String(milestone.preResolutionReleasedAmount), decimals)
+          : 0n;
+        settledBase = base;
+      } else {
+        const releasedAmountStr = milestone.releasedAmount
+          ? String(milestone.releasedAmount)
+          : milestone.status === MILESTONE_RELEASED
+            ? String(milestone.amount)
+            : "0";
+        freelancerPaidBase = toBaseUnits(releasedAmountStr, decimals);
+        settledBase = freelancerPaidBase;
+      }
+
+      const lockedBase = base > settledBase ? base - settledBase : 0n;
+
+      if (freelancerPaidBase > 0n) {
+        addTo(released, symbol, freelancerPaidBase);
       }
       if (lockedBase > 0n && isOpen) {
         addTo(locked, symbol, lockedBase);
@@ -146,13 +196,32 @@ const ACTION_LABELS: Record<string, string> = {
   funded: "Escrow funded",
   milestones_updated: "Milestones updated",
   milestone_released: "Milestone released",
+  milestone_reclaimed: "Milestone reclaimed",
+  milestone_refunded: "Milestone refunded",
+  milestone_settled: "Milestone settled",
+  cancelled: "Escrow cancelled",
   dispute_opened: "Dispute opened",
+  dispute_bond_updated: "Dispute bond updated",
+  dispute_limit_updated: "Dispute limit updated",
+  dispute_timeout_updated: "Dispute timeout updated",
+  dispute_bond_refunded: "Dispute bond refunded",
+  dispute_bond_forfeited: "Dispute bond forfeited",
   raised: "Dispute raised",
   approved: "Dispute approved",
   resolved: "Dispute resolved",
   dispute_resolved: "Dispute resolved",
   refunded: "Escrow refunded",
   rated: "Rating submitted",
+  threshold_updated: "Approval threshold updated",
+  arbitrator_added: "Arbitrator added",
+  arbitrator_removed: "Arbitrator removed",
+  code_updated: "Contract code updated",
+  dispute_contract_updated: "Dispute contract updated",
+  dispute_contract_proposed: "Dispute contract proposed",
+  dispute_contract_cancelled: "Dispute contract cancelled",
+  escrow_contract_proposed: "Escrow contract proposed",
+  escrow_contract_updated: "Escrow contract updated",
+  escrow_contract_cancelled: "Escrow contract cancelled",
 };
 
 /**

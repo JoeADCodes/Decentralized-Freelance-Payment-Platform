@@ -526,6 +526,71 @@ fn update_milestones_accepts_max_milestones() {
 }
 
 #[test]
+fn create_rejects_invalid_milestone_deadlines() {
+    let f = fixture();
+    // Ledger time is 1_000 and the expiry is 10_000: past, "now" and
+    // post-expiry deadlines are invalid.
+    for deadline in [1u64, 999, 1_000, 10_001, u64::MAX] {
+        let res = f.c().try_create(
+            &f.client,
+            &f.freelancer,
+            &f.token,
+            &milestones_with_deadlines(&f.env, &[(300, 2_000), (700, deadline)]),
+            &10_000,
+        );
+        assert!(
+            matches!(res, Err(Ok(EscrowError::InvalidMilestoneDeadline))),
+            "deadline {deadline} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn create_accepts_zero_future_and_expiry_milestone_deadlines() {
+    let f = fixture();
+    for deadline in [0u64, 1_001, 2_000, 10_000] {
+        let id = f.c().create(
+            &f.client,
+            &f.freelancer,
+            &f.token,
+            &milestones_with_deadlines(&f.env, &[(300, deadline)]),
+            &10_000,
+        );
+        assert_eq!(f.c().get(&id).milestones.get(0).unwrap().deadline, deadline);
+    }
+}
+
+#[test]
+fn update_milestones_rejects_invalid_milestone_deadlines() {
+    let f = fixture();
+    let id = f.c().create(
+        &f.client,
+        &f.freelancer,
+        &f.token,
+        &milestones(&f.env, &[300, 700]),
+        &10_000,
+    );
+    for deadline in [1u64, 1_000, 10_001] {
+        let res = f.c().try_update_milestones(
+            &id,
+            &milestones_with_deadlines(&f.env, &[(1_000, deadline)]),
+        );
+        assert!(
+            matches!(res, Err(Ok(EscrowError::InvalidMilestoneDeadline))),
+            "deadline {deadline} must be rejected"
+        );
+    }
+    // Nothing was replaced by the rejected updates.
+    assert_eq!(f.c().get(&id).milestones.len(), 2);
+
+    f.c().update_milestones(
+        &id,
+        &milestones_with_deadlines(&f.env, &[(400, 0), (600, 10_000)]),
+    );
+    assert_eq!(f.c().get(&id).milestones.get(1).unwrap().deadline, 10_000);
+}
+
+#[test]
 fn update_milestones_rejects_too_many_milestones() {
     let f = fixture();
     let id = f.c().create(
@@ -2345,9 +2410,11 @@ fn create_raw(f: &Fixture, milestones_xdr: &str) -> Result<u64, std::string::Str
         std::string::String::from("milestones rejected: cannot convert to Milestone vec")
     })?;
 
+    // Expiry leaves room for the pinned deadline (1_700_000_000).
+    let expiry = f.env.ledger().timestamp() + 2_000_000;
     let res = f
         .c()
-        .try_create(&f.client, &f.freelancer, &f.token, &milestones, &10_000);
+        .try_create(&f.client, &f.freelancer, &f.token, &milestones, &expiry);
 
     match res {
         Ok(Ok(id)) => Ok(id),
@@ -2361,6 +2428,8 @@ fn create_raw(f: &Fixture, milestones_xdr: &str) -> Result<u64, std::string::Str
 #[test]
 fn create_accepts_the_backends_pinned_milestone_xdr() {
     let f = fixture();
+    // The pinned second milestone's deadline must be in the future.
+    f.env.ledger().set_timestamp(1_699_000_000);
 
     let id = create_raw(&f, BACKEND_MILESTONES_XDR).expect("the pinned encoding must be accepted");
 

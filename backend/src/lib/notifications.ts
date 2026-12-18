@@ -359,3 +359,104 @@ export async function notifyJobAssigned(
     console.error(`[notifications] Failed to send job assignment email to ${freelancer.email}:`, err);
   }
 }
+
+export interface ArbitratorAssignmentInput {
+  disputeId: string;
+  jobId: string;
+  jobTitle: string;
+  escrowId: string | number | bigint | null;
+  reason?: string;
+  panel: string[];
+  db: {
+    user: {
+      findMany(args: {
+        where: { stellarAddress: { in: string[] } };
+        select: { id: true; stellarAddress: true; email: true; notifyOnDispute: true };
+      }): Promise<
+        Array<{
+          id: string;
+          stellarAddress: string;
+          email: string | null;
+          notifyOnDispute: boolean;
+        }>
+      >;
+    };
+    notification: {
+      upsert(args: {
+        where: { dedupeKey: string };
+        create: {
+          userId: string;
+          jobId: string;
+          type: "DISPUTED";
+          title: string;
+          message: string;
+          dedupeKey: string;
+        };
+        update: Record<string, never>;
+      }): Promise<unknown>;
+    };
+  };
+}
+
+/**
+ * Notifies active arbitrator panel members (in-app + email when opted in)
+ * when a dispute is raised/synced, deduplicated per (disputeId, userId) (#528).
+ */
+export async function notifyArbitratorDisputeAssigned(
+  input: ArbitratorAssignmentInput,
+): Promise<void> {
+  const addresses = [...new Set(input.panel.filter(Boolean))];
+  if (addresses.length === 0) return;
+
+  const users = await input.db.user.findMany({
+    where: { stellarAddress: { in: addresses } },
+    select: { id: true, stellarAddress: true, email: true, notifyOnDispute: true },
+  });
+  if (users.length === 0) return;
+
+  const maskedTitle = maskAddresses(input.jobTitle);
+  const maskedReason = input.reason ? maskAddresses(input.reason) : "";
+  const escrowLabel = input.escrowId !== null ? `Escrow #${String(input.escrowId)}` : "Escrow";
+  const message = maskedReason
+    ? `${escrowLabel} ("${maskedTitle}") has an open dispute awaiting panel review: ${maskedReason}`
+    : `${escrowLabel} ("${maskedTitle}") has an open dispute awaiting panel review.`;
+
+  const provider = getEmailProvider();
+  for (const user of users) {
+    const dedupeKey = `arbitrator-dispute:${input.disputeId}:${user.id}`;
+    try {
+      await input.db.notification.upsert({
+        where: { dedupeKey },
+        create: {
+          userId: user.id,
+          jobId: input.jobId,
+          type: "DISPUTED",
+          title: "Dispute assigned for arbitration",
+          message,
+          dedupeKey,
+        },
+        update: {},
+      });
+    } catch (err) {
+      console.error(`[notifications] Failed to create arbitrator notification for ${user.id}:`, err);
+    }
+
+    if (user.email && user.notifyOnDispute) {
+      try {
+        await provider.sendEmail({
+          to: user.email,
+          subject: `[Action Required] Dispute Assigned: ${maskedTitle}`,
+          text: [
+            "Hello,",
+            "",
+            message,
+            "",
+            `Open the Arbitrator Queue or visit /jobs/${input.jobId} to review evidence and cast your vote.`,
+          ].join("\n"),
+        });
+      } catch (err) {
+        console.error(`[notifications] Failed to email arbitrator ${user.email}:`, err);
+      }
+    }
+  }
+}

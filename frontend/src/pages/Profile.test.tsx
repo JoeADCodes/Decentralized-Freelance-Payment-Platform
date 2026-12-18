@@ -151,6 +151,20 @@ describe("Profile reputation", () => {
     expect(await summary("Rating: 4.00 / 5 from 2 review(s)")).toBeTruthy();
   });
 
+  it("formats large u64/i128 reputation aggregates without Number precision loss (#526)", async () => {
+    const largeWeight = 18_446_744_073_709_551_615n; // u64::MAX
+    const largeTotal = largeWeight * 4n + largeWeight / 4n; // 4.25
+    h.escrow.getReputation.mockResolvedValue({
+      total_score: largeTotal,
+      weight: largeWeight,
+      count: 42n,
+    });
+
+    render(<Profile />);
+
+    expect(await summary("Rating: 4.25 / 5 from 42 review(s)")).toBeTruthy();
+  });
+
   it("says there is nothing to show yet for an unrated address", async () => {
     h.escrow.getReputation.mockResolvedValue({ total_score: 0n, weight: 0n, count: 0n });
 

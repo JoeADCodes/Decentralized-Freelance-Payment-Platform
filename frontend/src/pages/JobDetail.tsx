@@ -68,6 +68,7 @@ import {
   requestDisputeResolve,
   submitRating as recordRating,
   uploadJobMilestoneDeliverable,
+  replaceJobMilestoneDeliverable,
   type DeliverableApi,
   type DisputeApprovalsApi,
   type DisputeEconomicsApi,
@@ -266,6 +267,11 @@ export default function JobDetail() {
   const [offChainJobId, setOffChainJobId] = useState<string | null>(null);
   const [deliverables, setDeliverables] = useState<Record<number, DeliverableApi[]>>({});
   const [attachingMilestoneIndex, setAttachingMilestoneIndex] = useState<number | null>(null);
+  const [replacingDeliverable, setReplacingDeliverable] = useState<{
+    id: string;
+    version: number;
+    fileName: string;
+  } | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [deliverableDesc, setDeliverableDesc] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -1072,31 +1078,59 @@ export default function JobDetail() {
 
       const token = await authenticate(publicKey, signMessage);
       if (controller.signal.aborted) return;
-      const newDeliv = await uploadJobMilestoneDeliverable(
-        targetJobId,
-        milestoneIndex,
-        {
-          fileName: file.name,
-          fileUrl,
-          fileSize: file.size,
-          fileType: file.type,
-          description: description || undefined,
-        },
-        token,
-        { signal: controller.signal },
-      );
+      const newDeliv = replacingDeliverable
+        ? await replaceJobMilestoneDeliverable(
+            targetJobId,
+            milestoneIndex,
+            replacingDeliverable.id,
+            {
+              fileName: file.name,
+              fileUrl,
+              fileSize: file.size,
+              fileType: file.type,
+              description: description || undefined,
+              expectedVersion: replacingDeliverable.version,
+            },
+            token,
+            { signal: controller.signal },
+          )
+        : await uploadJobMilestoneDeliverable(
+            targetJobId,
+            milestoneIndex,
+            {
+              fileName: file.name,
+              fileUrl,
+              fileSize: file.size,
+              fileType: file.type,
+              description: description || undefined,
+            },
+            token,
+            { signal: controller.signal },
+          );
       if (controller.signal.aborted) return;
 
       setDeliverables((prev) => ({
         ...prev,
-        [milestoneIndex]: [newDeliv, ...(prev[milestoneIndex] || [])],
+        [milestoneIndex]: [
+          newDeliv,
+          ...(prev[milestoneIndex] || []).map((item) =>
+            replacingDeliverable && item.id === replacingDeliverable.id
+              ? { ...item, status: "SUPERSEDED" as const }
+              : item,
+          ),
+        ],
       }));
       // Re-read the off-chain job so the list reflects the server's persisted
       // deliverables rather than relying on a manual page reload (#451).
       await loadJobDeliverables(targetJobId);
       if (controller.signal.aborted) return;
 
-      setUploadSuccess("Deliverable attached successfully!");
+      setUploadSuccess(
+        replacingDeliverable
+          ? `Replaced v${replacingDeliverable.version} with v${newDeliv.version ?? replacingDeliverable.version + 1}!`
+          : "Deliverable attached successfully!",
+      );
+      setReplacingDeliverable(null);
       setSelectedFile(null);
       setDeliverableDesc("");
       setUploadProgress(null);
@@ -1513,7 +1547,31 @@ export default function JobDetail() {
                     </form>
                   )}
 
-                {/* Deliverables for this milestone (issue #65). */}
+                {/* Deliverables for this milestone (issue #65, #521, #523). */}
+                {(() => {
+                  const milestoneDeadlinePassed =
+                    m.deadline > 0n && BigInt(now) >= m.deadline;
+                  const jobExpired = Boolean(
+                    offChainJob?.expiresAt &&
+                      now * 1000 >= new Date(offChainJob.expiresAt).getTime(),
+                  );
+                  const canUploadDeliverable =
+                    isFreelancer &&
+                    isActive &&
+                    !isSettled &&
+                    !milestoneDeadlinePassed &&
+                    !jobExpired;
+                  const uploadBlockedReason = isSettled
+                    ? "Deliverable uploads are closed because this milestone is settled."
+                    : !isActive
+                      ? "Deliverable uploads are only available while the job is active."
+                      : jobExpired
+                        ? "Deliverable uploads are closed because the job has expired."
+                        : milestoneDeadlinePassed
+                          ? "Deliverable uploads are closed because the milestone deadline has passed."
+                          : null;
+
+                  return (
                 <div
                   style={{
                     marginTop: "0.5rem",
@@ -1535,30 +1593,83 @@ export default function JobDetail() {
                         fontSize: "0.9rem",
                       }}
                     >
-                      {deliverables[i].map((d) => (
-                        <li key={d.id}>
-                          <a
-                            href={d.fileUrl}
-                            download={d.fileName}
-                            target="_blank"
-                            rel="noopener noreferrer"
+                      {deliverables[i].map((d) => {
+                        const isSuperseded = d.status === "SUPERSEDED";
+                        return (
+                          <li
+                            key={d.id}
+                            style={isSuperseded ? { opacity: 0.7 } : undefined}
                           >
-                            {d.fileName}
-                          </a>
-                          {d.fileSize ? ` (${(d.fileSize / 1024).toFixed(1)} KB)` : ""}
-                          {d.description ? ` — ${d.description}` : ""}
-                        </li>
-                      ))}
+                            <span style={{ fontWeight: 600, marginRight: "0.35rem" }}>
+                              v{d.version ?? 1}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: "0.75rem",
+                                padding: "0.1rem 0.35rem",
+                                borderRadius: "var(--radius)",
+                                border: "1px solid var(--border)",
+                                marginRight: "0.4rem",
+                              }}
+                            >
+                              {isSuperseded ? "Superseded" : "Current"}
+                            </span>
+                            <a
+                              href={d.fileUrl}
+                              download={d.fileName}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              {d.fileName}
+                            </a>
+                            {d.fileSize ? ` (${(d.fileSize / 1024).toFixed(1)} KB)` : ""}
+                            {d.description ? ` — ${d.description}` : ""}
+                            {d.replaces && (
+                              <span className="muted" style={{ marginLeft: "0.35rem" }}>
+                                (replaces v{d.replaces.version})
+                              </span>
+                            )}
+                            {canUploadDeliverable && !isSuperseded && (
+                              <button
+                                type="button"
+                                disabled={uploading}
+                                style={{ marginLeft: "0.5rem", fontSize: "0.8rem" }}
+                                onClick={() => {
+                                  setAttachingMilestoneIndex(i);
+                                  setReplacingDeliverable({
+                                    id: d.id,
+                                    version: d.version ?? 1,
+                                    fileName: d.fileName,
+                                  });
+                                  setUploadError(null);
+                                  setUploadSuccess(null);
+                                  setUploadProgress(null);
+                                }}
+                              >
+                                Replace
+                              </button>
+                            )}
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
 
-                  {isFreelancer && isActive && !isSettled && (
+                  {isFreelancer && !canUploadDeliverable && uploadBlockedReason && (
+                    <p className="muted" style={{ margin: "0.35rem 0 0", fontSize: "0.85rem" }}>
+                      {uploadBlockedReason}
+                    </p>
+                  )}
+
+                  {canUploadDeliverable && (
                     <div style={{ marginTop: "0.5rem" }}>
                       <button
                         type="button"
                         disabled={uploading}
                         onClick={() => {
-                          setAttachingMilestoneIndex(attachingMilestoneIndex === i ? null : i);
+                          const closing = attachingMilestoneIndex === i;
+                          setAttachingMilestoneIndex(closing ? null : i);
+                          setReplacingDeliverable(null);
                           setUploadError(null);
                           setUploadSuccess(null);
                           setUploadProgress(null);
@@ -1581,6 +1692,12 @@ export default function JobDetail() {
                             background: "var(--surface)",
                           }}
                         >
+                          {replacingDeliverable && (
+                            <p style={{ margin: "0 0 0.5rem", fontSize: "0.85rem" }}>
+                              Replacing <strong>v{replacingDeliverable.version}</strong> (
+                              {replacingDeliverable.fileName})
+                            </p>
+                          )}
                           <label>
                             Select File
                             <br />
@@ -1650,13 +1767,17 @@ export default function JobDetail() {
                               ? "Uploading…"
                               : uploadError && selectedFile
                                 ? "Retry Upload"
-                                : "Upload Deliverable"}
+                                : replacingDeliverable
+                                  ? "Upload Replacement"
+                                  : "Upload Deliverable"}
                           </button>
                         </form>
                       )}
                     </div>
                   )}
                 </div>
+                  );
+                })()}
               </li>
             );
           })}

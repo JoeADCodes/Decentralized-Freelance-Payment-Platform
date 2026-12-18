@@ -9,6 +9,8 @@
  * assets); use `toBaseUnits`/`fromBaseUnits` rather than hardcoding 1e7.
  */
 
+import { getFrontendConfig } from "./config";
+
 export type AssetCode = "USDC" | "XLM";
 
 export interface Asset {
@@ -42,16 +44,18 @@ function parseDecimals(raw: string | undefined, fallback: number, symbol: string
   return value;
 }
 
+const runtimeConfig = getFrontendConfig();
+
 export const ASSETS: Asset[] = [
   {
     symbol: "USDC",
-    contractId: import.meta.env.VITE_USDC_CONTRACT_ID ?? "",
+    contractId: runtimeConfig.contracts.usdc,
     decimals: parseDecimals(import.meta.env.VITE_USDC_DECIMALS, 7, "USDC"),
     priceId: "usd-coin",
   },
   {
     symbol: "XLM",
-    contractId: import.meta.env.VITE_XLM_CONTRACT_ID ?? "",
+    contractId: runtimeConfig.contracts.xlm,
     decimals: parseDecimals(import.meta.env.VITE_XLM_DECIMALS, 7, "XLM"),
     priceId: "stellar",
   },

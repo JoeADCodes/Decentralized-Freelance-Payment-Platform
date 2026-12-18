@@ -478,6 +478,14 @@ The containerised frontend image uses nginx as a reverse proxy for `/api/` traff
 - In the browser, API calls made to `/api/*` on port 5173 hit nginx on container port 8080, which reverse-proxies them directly to `http://backend:3000`.
 - In local development (`npm run dev`), Vite's dev server proxy similarly forwards `/api` to `http://localhost:3000`.
 - For external or custom deployments where the frontend and backend are hosted on separate domains, `VITE_API_URL` can be set to an absolute backend URL at build time. The message stream URL is built from this origin rather than a hard-coded relative path.
+- `frontend/src/lib/config.ts` validates `VITE_NETWORK`, `VITE_API_URL`, and all five contract IDs (`VITE_ESCROW_CONTRACT_ID`, `VITE_DISPUTE_CONTRACT_ID`, `VITE_REPUTATION_CONTRACT_ID`, `VITE_USDC_CONTRACT_ID`, `VITE_XLM_CONTRACT_ID`) at startup/build; in production builds, missing values fail fast instead of defaulting to `http://localhost:3000`.
+- During `docker build` (`frontend/Dockerfile`), `frontend/scripts/generate-nginx-conf.mjs` automatically updates `connect-src` in `nginx.conf` to include the origin from `VITE_API_URL`, the configured network's Soroban RPC/Horizon endpoints, CoinGecko, and `VITE_SENTRY_DSN` without wildcard or `unsafe-*` expansions.
+
+### Contract Freshness, Readiness & E2E Verification (issues #541, #545)
+
+- **Readiness semantics (`/ready` vs `/health`)**: When contract IDs are configured, `/health` and `/ready` expose `contracts` freshness and on-chain sync status, update `freelance_contract_freshness_status` / `freelance_contract_config_mismatch_count` Prometheus metrics, and trigger deduplicated alerts on drift or RPC failure. In `NODE_ENV=production`, `/ready` fails closed with HTTP `503` on stale IDs, config drift, or unreachable/uninitialized contracts. Set `ALLOW_STALE_CONTRACTS=true` as a temporary override during staged contract migrations.
+- **Admin diagnostics**: `GET /api/admin/indexer/contract-freshness` forces an uncached check of deployment manifest freshness and on-chain contract state.
+- **Live Soroban E2E suite**: Build contract WASMs (`cd contracts && stellar contract build`), start `docker compose up -d stellar-standalone`, and run `cd backend && E2E_REQUIRE_LIVE=true npm run test:e2e`.
 
 ### Real-time messages (SSE) behind a proxy (issue #510)
 

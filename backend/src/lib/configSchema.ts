@@ -68,7 +68,7 @@ const baseSchema = z.object({
       "must be a PostgreSQL connection URL (postgres:// or postgresql://)",
     ),
   JWT_SECRET: z.string().min(32, "must be at least 32 characters"),
-  STELLAR_NETWORK: z.enum(["testnet", "mainnet"]).default("testnet"),
+  STELLAR_NETWORK: z.enum(["testnet", "mainnet", "standalone"]).default("testnet"),
   HORIZON_URL: optionalHttpUrl,
   SOROBAN_RPC_URL: z.string().url(),
   ESCROW_CONTRACT_ID: contractId,
@@ -116,6 +116,8 @@ const baseSchema = z.object({
   METRICS_TOKEN: z.string().optional(),
   // Explicit opt-in for unauthenticated metrics in local development only.
   ALLOW_UNAUTHENTICATED_METRICS: strictBoolean(false),
+  // Temporary override to allow readiness to pass despite stale/drifted contracts (#541).
+  ALLOW_STALE_CONTRACTS: strictBoolean(false),
   CLEANUP_INTERVAL_MS: z.coerce.number().int().min(0).default(15 * 60 * 1000),
   // Cleanup retention policy (issue #554)
   CLEANUP_BATCH_SIZE: z.coerce.number().int().positive().default(500),
@@ -211,6 +213,9 @@ const baseSchema = z.object({
   if (!isProduction) return;
 
   // --- Production-only fail-fast hardening -------------------------------
+  if (env.STELLAR_NETWORK === "standalone") {
+    issue(["STELLAR_NETWORK"], "standalone network is only allowed in local/development environments");
+  }
   const insecureSecretPatterns = [
     /change[_ -]?me/i,
     /dev[-_ ]?only/i,
